@@ -317,9 +317,10 @@
         }
         return memo
       }
-      // «пропущен» — два источника, иконка одна (⊘):
-      // 1) явное решение человека: шаг пропущен через гейт с опцией skip (t.skipped — воркер
-      //    закрыл задачу с пометкой ПРОПУЩЕН и запомнил это; в движке она completed);
+      // «пропущен» — источники разные, иконка одна (⊘):
+      // 1) t.skipped от воркера: задача закрыта БЕЗ выполнения, в движке она completed — по
+      //    решению гейта (запись плагина), с пометкой «ПРОПУЩЕН» в результате (закрыл
+      //    координатор) или просто без единого запуска; кто именно — t.skippedBy;
       // 2) вывод панели: ни одной попытки, флоу уже прошёл позицию — координатор не счёл нужным.
       //    Optional-подшаги и проверки блоков условны по своей природе (бриф: «не нужен —
       //    пропусти»); обязательный шаг с попытками сюда не попадёт.
@@ -329,9 +330,23 @@
           !(S.snap?.workers || []).some((w) => w.taskId === t.id) &&
           (t.optional || String(t.parentTaskId || '').startsWith('step:')))
       const SKIP_ICON = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="5.6" stroke="rgba(139,148,158,.75)" stroke-width="1.6"/><path d="M4 12L12 4" stroke="rgba(139,148,158,.75)" stroke-width="1.6" stroke-linecap="round"/></svg>`
+      // Подпись и подсказка — по источнику: запись плагина (гейт), пометка «ПРОПУЩЕН» в задаче
+      // (закрыл координатор), закрытие без единого запуска, либо вывод самой панели.
+      const skipLabel = (t) =>
+        t.skippedBy === 'gate' ? 'ПРОПУЩЕН (решение гейта)'
+          : t.skippedBy === 'marked' ? 'ПРОПУЩЕН (не запускался)'
+          : t.skippedBy === 'unstarted' ? 'ЗАКРЫТ БЕЗ ЗАПУСКА'
+          : 'ПРОПУЩЕН'
+      const skipTitle = (t) =>
+        (t.skippedBy === 'gate' ? 'пропущен по решению гейта: шаг не выполнялся'
+          : t.skippedBy === 'marked' ? 'закрыт с пометкой ПРОПУЩЕН: не запускался ни разу'
+          : t.skippedBy === 'unstarted' ? 'закрыт без единого запуска: не выполнялся'
+          : 'пропущен: не запускался, флоу уже прошёл его позицию') +
+        (t.skipNote ? '. ' + t.skipNote : '') +
+        (t.skippedBy ? '. «Перезапустить шаг» возвращает его в работу' : '')
       const skippedIcon = (t, passedOrder) =>
         isSkipped(t, passedOrder)
-          ? `<span title="${t.skipped === true ? 'пропущен по решению гейта: шаг не выполнялся. «Перезапустить шаг» возвращает его в работу' : 'пропущен: не запускался, флоу уже прошёл его позицию'}" style="display:inline-flex">${SKIP_ICON}</span>`
+          ? `<span title="${esc(skipTitle(t))}" style="display:inline-flex">${SKIP_ICON}</span>`
           : ''
       const statusIcon = (status) =>
         status === 'succeeded' ? ICON.ok
@@ -1193,7 +1208,7 @@
           const lastVerdict = attempts.length > 0 ? (attempts[attempts.length - 1].verdict ?? null) : null
           const rejected = e.status === 'succeeded' && lastVerdict === 'request-changes'
           const meta = [
-            t.agent, skipped ? (t.skipped === true ? 'ПРОПУЩЕН (решение гейта)' : 'ПРОПУЩЕН') : rejected ? 'отклонено (request-changes)' : STATUS_TEXT[e.status] ?? e.status,
+            t.agent, skipped ? skipLabel(t) : rejected ? 'отклонено (request-changes)' : STATUS_TEXT[e.status] ?? e.status,
             t.order == null ? 'вне шаблона (создана координатором)' : null,
             (t.deps || []).length > 0 ? 'после: ' + t.deps.map((d) => short(d, 'task_')).join(', ') : null,
             t.dispatchId ? 'воркер ' + short(t.dispatchId, 'ctx_') : null

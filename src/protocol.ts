@@ -27,9 +27,16 @@ export type WfTask = {
    *  renders a neutral dot instead of a green check. Non-review workers' success is the
    *  signal itself. */
   expectsVerdict: boolean
-  /** Явное решение человека: шаг пропущен через гейт (опция skip). Задача закрыта в движке как
-   *  completed, но не выполнялась — панель рисует «пропущен», в выполненные не считает. */
+  /** Задача закрыта БЕЗ выполнения (в движке она completed): пропуск через гейт с опцией skip,
+   *  закрытие координатором с пометкой «ПРОПУЩЕН» или закрытие без единого запуска. Панель
+   *  рисует «пропущен», в выполненные не считает. Кто закрыл — `skippedBy`. */
   skipped: boolean
+  /** Источник «закрыта без выполнения»: 'gate' — запись плагина `skipped.<run>` (решение
+   *  человека по гейту); 'marked' — результат задачи в движке начинается с «ПРОПУЩЕН»;
+   *  'unstarted' — у completed-задачи нет ни одного диспетчера. */
+  skippedBy?: 'gate' | 'marked' | 'unstarted' | null
+  /** Почему задача закрыта без выполнения — начало её результата в движке. */
+  skipNote?: string | null
 }
 
 export type WfGate = {

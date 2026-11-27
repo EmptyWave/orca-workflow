@@ -221,6 +221,37 @@ export default function activate(orca: OrcaWorkerApi): void {
     return out
   }
 
+  /** Задачи рана, закрытые БЕЗ выполнения, — из базы движка, одним запросом. В движке такая
+   *  задача completed, а статуса «пропущен» у него нет. Два признака: результат помечен
+   *  «ПРОПУЩЕН» (так закрывает координатор ненужные подшаги и наш пропуск через гейт) либо у
+   *  задачи нет ни одного диспетчера — ни разу не запускалась, что бы ни было написано в
+   *  результате. `note` — начало результата (почему закрыта). База недоступна — пусто: остаётся
+   *  запись плагина `skipped.<run>`. */
+  async function closedUnstarted(runId: string): Promise<Map<string, { marked: boolean; note: string | null }>> {
+    const out = new Map<string, { marked: boolean; note: string | null }>()
+    if (!/^run_[A-Za-z0-9]+$/.test(runId)) return out
+    try {
+      const db = `${homedir()}/Library/Application Support/orca/orchestration.db`
+      const noDispatch = 'NOT EXISTS (SELECT 1 FROM dispatch_contexts d WHERE d.task_id = t.id)'
+      const marked = "trim(t.result) LIKE 'ПРОПУЩЕН%'"
+      const raw = await bridge.run(
+        `sqlite3 -readonly ${shellQuote(db)} "SELECT t.id, ${marked}, substr(replace(trim(t.result), char(10), ' '), 1, 240), ${noDispatch} FROM tasks t WHERE t.run_id = '${runId}' AND t.status = 'completed' AND (${marked} OR ${noDispatch});"`
+      )
+      for (const line of raw.split('\n')) {
+        const [id, isMarked, ...rest] = line.split('|')
+        if (!id?.startsWith('task_')) continue
+        const isMarkedRow = isMarked === '1'
+        // Столбцы: id | пометка | начало результата | «без запуска». Причина — третий целиком
+        // (в нём тоже бывает «|») без самой пометки: «ПРОПУЩЕН: почему» → «почему».
+        const note = (rest.slice(0, -1).join('|') || '').replace(isMarkedRow ? /^ПРОПУЩЕН\s*[:—-]?\s*/i : /^\s+/, '')
+        out.set(id, { marked: isMarkedRow, note: note || null })
+      }
+    } catch {
+      // база недоступна — пропуски остаются по записи плагина
+    }
+    return out
+  }
+
   async function snapshot(runId: string | null): Promise<WfSnapshot> {
     const at = Date.now()
     const runs = await listRuns()
@@ -267,12 +298,23 @@ export default function activate(orca: OrcaWorkerApi): void {
       await sleep(300)
       autoStored = await orca.storage.get(`auto.${runId}`).catch(() => null)
     }
-    // Явные пропуски через гейт (опция skip): задача закрыта в движке как completed, но не
-    // выполнялась. Движок статуса «пропущен» не знает — истина только здесь.
+    // Задачи, закрытые БЕЗ выполнения: в движке они completed. Панели нужны оба источника:
+    //  - запись плагина `skipped.<run>` — пропуск через гейт с опцией skip (решение человека);
+    //  - сама задача в базе движка — координатор закрыл её с пометкой «ПРОПУЩЕН» или просто
+    //    закрыл, ни разу не запустив. Раньше читалась только запись плагина: закрытые
+    //    координатором optional-подшаги показывались выполненными.
     const skippedStored = await storageGet<Record<string, unknown>>(`skipped.${runId}`).catch(() => null)
     const skippedSet = new Set(
       skippedStored && typeof skippedStored === 'object' ? Object.keys(skippedStored).filter((k) => k !== '') : []
     )
+    const closed = await closedUnstarted(runId)
+    const markSkipped = (task: WfTask): void => {
+      const byGate = skippedSet.has(task.id)
+      const rec = closed.get(task.id)
+      task.skipped = byGate || rec !== undefined
+      task.skippedBy = byGate ? 'gate' : rec ? (rec.marked ? 'marked' : 'unstarted') : null
+      task.skipNote = rec?.note ?? null
+    }
     let autoGates: Record<string, { goto?: string | null }> = {}
     if (autoStored && typeof autoStored === 'object') {
       const autoData = (autoStored as {
@@ -293,10 +335,10 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
         task.parentTaskId = autoData.children?.[task.id] ?? autoData.optionals?.[task.id]?.parentTaskId ?? null
         if (autoData.optionals?.[task.id]) task.optional = true
-        task.skipped = skippedSet.has(task.id)
+        markSkipped(task)
       }
     }
-    for (const task of tasks) task.skipped = skippedSet.has(task.id)
+    for (const task of tasks) markSkipped(task)
     // Manual agent notes for runs raised before per-step configuration existed.
     const agentsStored = await orca.storage.get(`agents.${runId}`)
     if (agentsStored && typeof agentsStored === 'object') {

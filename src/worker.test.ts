@@ -50,7 +50,7 @@ const CARDS: Record<string, string> = {
   committer: 'agent: claude\nspec: COMMIT SPEC\n'
 }
 
-function makeHost(opts: { focus?: string; storage?: Record<string, unknown>; workerRead?: string; inbox?: string; workerList?: string; dispatchTimes?: string; tasks?: string; gates?: string; ready?: string; workspaces?: unknown[]; repoPath?: string; workers?: Record<string, string>; dropWorkers?: string[]; runId?: string | (() => string); runList?: string; coordinators?: string } = {}) {
+function makeHost(opts: { focus?: string; storage?: Record<string, unknown>; workerRead?: string; inbox?: string; workerList?: string; dispatchTimes?: string; tasks?: string; gates?: string; ready?: string; workspaces?: unknown[]; repoPath?: string; workers?: Record<string, string>; dropWorkers?: string[]; runId?: string | (() => string); runList?: string; coordinators?: string; closedTasks?: string } = {}) {
   let created = 0
   const createdWorktrees: string[] = [] // что «создала» команда worktree create в этой сцене
   const LS_DIR = '/Users/tester/orca-plugins/workflow-view/workflows'
@@ -59,6 +59,10 @@ function makeHost(opts: { focus?: string; storage?: Record<string, unknown>; wor
     // Терминал-помощник для --from создаётся CLI-командой — тоже спавном.
     if (command.includes('orca agent launch')) {
       return '{"ok":true,"result":{"terminal":{"handle":"t_coord_session"}}}'
+    }
+    if (command.includes('FROM tasks t WHERE t.run_id')) {
+      // Задачи, закрытые без запуска: id | результат помечен «ПРОПУЩЕН» (0/1) | начало результата
+      return opts.closedTasks ?? ''
     }
     if (command.includes('worker-read')) {
       return opts.workerRead ?? JSON.stringify({ ok: true, result: { dispatchId: 'ctx_x', transcript: { messages: [
@@ -282,7 +286,7 @@ const spawned = (): string[] => spawnedCommands
 
 async function withWorker(
   fn: (worker: Awaited<ReturnType<typeof mountWorker>>, host: MockHost) => Promise<void>,
-  opts: { focus?: string; storage?: Record<string, unknown>; workerRead?: string; inbox?: string; workerList?: string; dispatchTimes?: string; workspaces?: unknown[]; repoPath?: string; workers?: Record<string, string>; dropWorkers?: string[]; runId?: string | (() => string); runList?: string; coordinators?: string } = {}
+  opts: { focus?: string; storage?: Record<string, unknown>; workerRead?: string; inbox?: string; workerList?: string; dispatchTimes?: string; workspaces?: unknown[]; repoPath?: string; workers?: Record<string, string>; dropWorkers?: string[]; runId?: string | (() => string); runList?: string; coordinators?: string; closedTasks?: string } = {}
 ): Promise<void> {
   const host = makeHost(opts)
   const canned = currentCanned as (command: string) => string
@@ -388,6 +392,47 @@ test('session.workspace называет путь и id воркспейса с�
     const r = await worker.request('session.workspace')
     assert.equal(r.path, '/Users/tester/PhpstormProjects/biz.erp')
     assert.equal(r.workspaceId, 'w1', 'id из workspace.list — его называет agent.status.changed (workspaceListId)')
+  }))
+
+test('закрытая без запуска задача — не «готово», а пропущенная: источник — сама задача в движке', () =>
+  withWorker(async (worker) => {
+    const snap = await worker.request('state.get', { runId: 'run_2' })
+    const byId = Object.fromEntries(snap.tasks.map((t) => [t.id, t]))
+    assert.equal(byId.task_plan.skipped, false, 'выполненная воркером задача — не пропущена')
+    assert.equal(byId.task_dev.skipped, false, 'completed после запуска — выполнена')
+    assert.equal(byId.task_ws.skipped, true, 'закрыта координатором с пометкой — не выполнена')
+    assert.equal(byId.task_ws.skippedBy, 'marked')
+    assert.match(byId.task_ws.skipNote, /веб-поиск не нужен/, 'почему закрыта — из результата задачи')
+    assert.ok(!byId.task_ws.skipNote.startsWith('ПРОПУЩЕН'), 'сама пометка в причину не входит')
+    assert.equal(byId.task_ba.skippedBy, 'marked')
+    assert.equal(byId.task_manual.skipped, true, 'закрыта без единого запуска и без пометки — тоже не выполнена')
+    assert.equal(byId.task_manual.skippedBy, 'unstarted')
+    assert.equal(byId.task_manual.skipNote, 'сделал сам')
+    assert.equal(byId.task_plan.skippedBy, null)
+    assert.equal(byId.task_plan.skipNote, null)
+  }, {
+    tasks: JSON.stringify({ ok: true, result: { tasks: [
+      { id: 'task_plan', title: 'plan План', status: 'succeeded' },
+      { id: 'task_ws', title: 'web-search Поиск', status: 'completed' },
+      { id: 'task_ba', title: 'ba-review Ревью', status: 'completed' },
+      { id: 'task_manual', title: 'commit Коммит', status: 'completed' },
+      { id: 'task_dev', title: 'dev Разработка', status: 'completed' }
+    ] } }),
+    // Запрос движка отвечает только закрытыми без запуска: id | результат помечен «ПРОПУЩЕН» | начало результата
+    closedTasks: 'task_ws|1|ПРОПУЩЕН: optional-подшаг шага plan. Внешний веб-поиск не нужен — задача внутренняя|1\n' +
+      'task_ba|1|ПРОПУЩЕН: optional-подшаг шага plan. БА-дизайна нет|1\ntask_manual|0|сделал сам|1'
+  }))
+
+test('решение человека по гейту главнее пометки: пропуск через гейт остаётся «решением гейта»', () =>
+  withWorker(async (worker) => {
+    const snap = await worker.request('state.get', { runId: 'run_2' })
+    const t = snap.tasks.find((x) => x.id === 'task_b')
+    assert.equal(t.skipped, true)
+    assert.equal(t.skippedBy, 'gate')
+  }, {
+    tasks: '{"ok":true,"result":{"tasks":[{"id":"task_b","title":"dev Разработка","status":"completed"}]}}',
+    closedTasks: 'task_b|1|ПРОПУЩЕН: решение гейта «Пускать dev?» (skip)|1',
+    storage: { 'skipped.run_2': { task_b: { at: 1, gateId: 'gate_1', goto: null } } }
   }))
 
 test('template.list читает библиотеку и резолвит specFile', () =>
