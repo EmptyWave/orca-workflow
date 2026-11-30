@@ -1,7 +1,7 @@
 // The plugin's worker: the CLI bridge, orchestration snapshot, gate/task management and
 // template materialization. Runs for as long as the plugin is enabled (it owns a status
 // bar item), polls a light refresh, and pushes 'state.changed' to open panels.
-import { Bridge, BridgeError, causeOf, expandHome, realPath, shellPath, sleep } from './bridge'
+import { Bridge, BridgeError, causeOf, expandHome, realPath, shellPath, sleep, tail } from './bridge'
 import type { WfGate, WfJob, WfRun, WfSnapshot, WfSpecialist, WfStep, WfTask, WfTemplate, WfWorker } from './protocol'
 import { applyPlaceholders, materialize, parseTemplate, rechecksDue, topoUnits } from './workflow'
 import { parseYaml, type YamlValue } from './yaml'
@@ -76,6 +76,8 @@ let activeBridge: Bridge | null = null
 
 /** Test seam: the agent boot wait before verifying the coordinator terminal. */
 export const coordLaunch = { bootWaitMs: 8_000 }
+/** Test seam: сколько ждать, пока координатор выполнит решение из письма, и как часто перечитывать гейт. */
+export const coordGate = { waitMs: 30_000, pollMs: 2_000 }
 
 export default function activate(orca: OrcaWorkerApi): void {
   const bridge = new Bridge(orca)
@@ -1042,8 +1044,10 @@ export default function activate(orca: OrcaWorkerApi): void {
       '• Результат подшага верни родителю дословно в этом же ключе: воркер.wait — не жди; worker-read отчёт подшага и приложи его факты к следующему раунду родителя.',
       '• Ничего не додумывай за воркеров: пересылай факты как есть, свои выводы помечай отдельно.',
       '5. Не можешь решить — напиши человеку в этот чат (суть, варианты, рекомендация) и заверши ход.',
-      `6. Гейт из флоу — стоп для человека, но НЕ засыпай на нём: задай вопрос в этот чат и ОСТАВАЙСЯ В ХОДЕ, опрашивая orca orchestration gate-list --run ${runId} --json каждые ~20 секунд (sleep 20). Человек ответит в чате или закроет гейт кнопкой в панели — оба пути меняют статус в gate-list; решение из панели приходит и в ящик (orchestration check). Гейт закрыт → продолжай флоу сразу же. ~10 минут тишины → заверши ход с резюме «жду ответа по гейту» и продолжи после сообщения человека.`,
-      '6a. Гейт решён как skip (в ящике — «Гейт решён из панели: skip»): перечисленные в сообщении шаги человек пропустил — их задачи закрыты с пометкой ПРОПУЩЕН. НЕ запускай их и не создавай взамен новые; продолжай флоу с шага, названного в сообщении (on_skip из брифа), как будто пропущенные шаги выполнены.',
+      `6. Гейт из флоу — стоп для человека. Задай вопрос в этот чат (что именно подтверждается, варианты) и ЗАВЕРШИ ХОД — ответ придёт сюда сообщением, опрашивать ничего не нужно. Ответил человек в чате — возьми id гейта: orca orchestration gate-list --run ${runId} --json; сам закрой его: orca orchestration gate-resolve --id <gate_id> --resolution <решение> --json — и веди флоу по исходу. Нажал человек кнопку в панели — придёт письмо «Гейт решён человеком: …» с готовой командой: выполни её и продолжай. Шаг за гейтом не стартуй до решения.`,
+      '6a. Письмо «Гейт решён человеком: skip» — пропуск по решению человека: выполни команды из письма по порядку (они закрывают перечисленные задачи с пометкой ПРОПУЩЕН и закрывают гейт как skip). Закрытые задачи НЕ запускай и не создавай взамен; продолжай флоу с шага, названного в письме (on_skip из брифа), как будто пропущенные шаги выполнены.',
+      '6b. Письмо «Человек перезапустил шаг: …» — верни названные задачи в pending его командами и продолжай флоу с этого шага. Решение человека из панели — такое же решение, как ответ в чате: выполняй без повторных вопросов.',
+      `6c. Команда вернула отказ run_required («No Run is bound») или consumer_fenced («needs the coordinator bound to the Run») — ран отвязан от тебя. Выполни orca orchestration run-use --id ${runId} --json и повтори команду.`,
       '7. Итог: когда последний шаг завершён, собери сводку по флою и закончи.'
     ].join('\n')
   }
@@ -1880,8 +1884,51 @@ export default function activate(orca: OrcaWorkerApi): void {
     return `path:${projectPath}`
   }
 
+  /** Только для рана БЕЗ координатора: `run-use` делает помощника координатором и фенсит
+   *  прежнего (consumer_fenced) — координатор-чат после этого отрезан от рана даже письмом. */
   async function bindRun(runId: string): Promise<void> {
     await bridge.run(`orca orchestration run-use --id ${shellQuote(runId)} --json`)
+  }
+
+  /** Привязан ли к рану координатор — сессия чата или терминал: ему Орка доставит письмо. */
+  async function coordinatorOf(runId: string): Promise<string | null> {
+    const run = (await listRuns()).find((r) => r.runId === runId)
+    return run?.coordinatorSessionId || run?.coordinatorTerminal || null
+  }
+
+  /** Письмо координатору рана — единственный канал, которым панель двигает флоу, не трогая ран:
+   *  Орка приносит его сообщением в чат/терминал координатора и будит его, а ран остаётся у него.
+   *  Возвращает предупреждение Орки, когда доставить сейчас не удалось (координатор недоступен). */
+  async function mailCoordinator(runId: string, subject: string, body: string): Promise<string | null> {
+    const from = await bridge.senderFlag()
+    const out = await bridge.run(
+      `orca orchestration send --to ${shellQuote(`run:${runId}`)} --subject ${shellQuote(subject)} --body ${shellQuote(body)} --json${from}`
+    )
+    try {
+      const doc = JSON.parse(extractJson(out)) as { result?: { warnings?: unknown } }
+      const warnings = Array.isArray(doc.result?.warnings) ? (doc.result?.warnings as unknown[]).map(String) : []
+      return warnings.length > 0 ? tail(warnings.join(' '), 300) : null
+    } catch {
+      return null
+    }
+  }
+
+  /** Ждём, пока координатор выполнит решение из письма: гейт больше не pending. */
+  async function waitGateResolved(runId: string, gateId: string, timeoutMs: number): Promise<boolean> {
+    const until = Date.now() + timeoutMs
+    while (Date.now() < until) {
+      await sleep(coordGate.pollMs)
+      try {
+        const rows = await bridge.json<{ result?: { gates?: Array<{ id?: string; status?: string }> } }>(
+          `orca orchestration gate-list --run ${shellQuote(runId)} --json`
+        )
+        const gate = (rows.result?.gates ?? []).find((g) => g.id === gateId)
+        if (!gate || gate.status !== 'pending') return true
+      } catch {
+        // прочитаем ещё раз
+      }
+    }
+    return false
   }
 
   /** Ещё не начатая задача (не работает, не завершена, не пропущена) — только такую skip и закрывает. */
@@ -1948,7 +1995,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       // Координатор узнаёт о skip из ящика: закрытые задачи нельзя запускать, флоу — с resumeAt
       try {
         await bridge.run(
-          `orca orchestration send --to ${shellQuote(`run:${runId}`)} --subject ${shellQuote('Гейт решён из панели: skip')} --body ${shellQuote(
+          `orca orchestration send --to ${shellQuote(`run:${runId}`)} --subject ${shellQuote('Гейт решён человеком: skip')} --body ${shellQuote(
             `Человек ответил на гейт «${gate.question}» → skip. Пропущены (задачи закрыты с пометкой ПРОПУЩЕН — НЕ запускать их): ${[held, ...lead]
               .filter((t): t is WfTask => t !== null)
               .map((t) => `«${t.title}»`)
@@ -2008,34 +2055,86 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('gate.resolve', async ({ gateId, resolution, runId, question }) => {
     everUsed = true
-    // Мутация — от терминала моста (run-use): чат-сессию нельзя заявить как --from
-    // (session_caller_chat_not_declarable), а терминал — объявляемая идентичность.
-    if (runId) await bindRun(runId)
-    if (resolution === 'skip') {
-      if (!runId) throw new BridgeError('skip: не указан ран', 'cli_error')
-      return skipGate(runId, gateId, question)
+    // Без рана некому адресовать письмо — прямое решение, как раньше.
+    if (!runId) {
+      await bridge.run(`orca orchestration gate-resolve --id ${shellQuote(gateId)} --resolution ${shellQuote(resolution)} --json`)
+      void refresh()
+      return { ok: true as const, by: 'panel' as const, resolved: null, warning: null, skipped: [], resumeAt: null }
     }
-    await bridge.run(
-      `orca orchestration gate-resolve --id ${shellQuote(gateId)} --resolution ${shellQuote(resolution)} --json`
-    )
-    // Ответ из панели должен дойти до того, кто его ждёт: закрытый гейт не будит сессию
-    // координатора (она могла закончить ход в ожидании ответа человека). Шлём сообщение
-    // в чат координатора; неудача не ломает resolve — статус он всё равно увидит.
-    if (runId) {
-      const q = typeof question === 'string' && question !== '' ? `«${question}»` : 'гейт'
-      // Будящего канала в чат у движка нет (уснувшую сессию будит только сообщение
-      // человека), поэтому — в ящик рана: координатор прочитает его командой check
-      // на следующем ходу, а панель подскажет человеку, что сказать координатору.
-      try {
-        await bridge.run(
-          `orca orchestration send --to ${shellQuote(`run:${runId}`)} --subject ${shellQuote(`Гейт решён из панели: ${resolution}`)} --body ${shellQuote(`Человек ответил на гейт ${q} → ${resolution}. Удерживаемый шаг разблокирован — продолжай флоу.`)} --json`
-        )
-      } catch {
-        // координатор узнает из статусов при следующем ходе
+    const snap = await snapshot(runId)
+    const gate = snap.gates.find((g) => g.id === gateId)
+    if (gate && gate.status !== 'pending') throw new BridgeError('гейт уже решён', 'cli_error')
+    const q = typeof question === 'string' && question !== '' ? question : (gate?.question ?? 'гейт')
+    // Ран без привязанного координатора: будить некого — решаем сами (помощник и так
+    // ничей ран не отберёт). Продолжать флоу после этого некому — панель об этом скажет.
+    if (!(await coordinatorOf(runId))) {
+      if (resolution === 'skip') {
+        const done = await skipGate(runId, gateId, question)
+        return { ...done, by: 'panel' as const, resolved: true, warning: null }
       }
+      await bindRun(runId)
+      await bridge.run(`orca orchestration gate-resolve --id ${shellQuote(gateId)} --resolution ${shellQuote(resolution)} --json`)
+      void refresh()
+      return { ok: true as const, by: 'panel' as const, resolved: true, warning: null, skipped: [], resumeAt: null }
+    }
+    // Координатор на месте — флоу ведёт он. Письмо в его чат будит его и приносит готовые
+    // команды; ран у него и остаётся. Прежний порядок — run-use от помощника, закрытие гейта,
+    // письмо — отбирал ран у координатора (consumer_fenced): письмо уходило помощнику, а
+    // координатор, даже разбуженный человеком, получал run_required на каждую мутацию.
+    const mail = async (subject: string, body: string): Promise<string | null> => mailCoordinator(runId, subject, body)
+    let skipped: string[] = []
+    let resumeAt: string | null = null
+    let warning: string | null = null
+    if (resolution === 'skip') {
+      if (!gate) throw new BridgeError(`гейт ${gateId} не найден в ране`, 'cli_error')
+      const auto = await loadAuto(runId)
+      const stepOf = (taskId: string): string | null => auto?.tasks?.[taskId]?.stepId ?? null
+      const { held, lead, resumeAt: resume } = skipTargets(snap, gate, stepOf)
+      // Работающий или завершённый шаг пропустить нельзя — отказ до того, как координатор начал.
+      if (held && !isOpenTask(held)) {
+        throw new BridgeError(
+          held.skipped
+            ? `шаг «${held.title}» уже пропущен`
+            : `шаг «${held.title}» уже ${held.status === 'dispatched' ? 'выполняется' : 'завершён'} — пропустить нельзя`,
+          'cli_error'
+        )
+      }
+      const marker = `ПРОПУЩЕН: решение гейта «${q}» (skip)`
+      const close = (id: string): string => `orca orchestration task-update --id ${id} --status completed --result '${marker}' --json`
+      const commands = [
+        ...lead.map((t) => close(t.id)),
+        held
+          ? `orca orchestration gate-resolve --id ${gateId} --resolution skip --json && ${close(held.id)}`
+          : `orca orchestration gate-resolve --id ${gateId} --resolution skip --json`
+      ]
+      const closed = [held, ...lead].filter((t): t is WfTask => t !== null)
+      warning = await mail('Гейт решён человеком: skip', [
+        `Человек ответил на гейт «${q}» из панели → skip. Выполни команды по порядку, ничего не запуская:`,
+        ...commands.map((c, i) => `${i + 1}) ${c}`),
+        `Закрытые задачи (${closed.map((t) => `«${t.title}»`).join(', ')}) НЕ запускай и не создавай взамен. ` +
+          `Продолжай флоу${resume ? ` с шага «${resume}»` : ' со следующего шага за пропущенным'}.`
+      ].join('\n'))
+      skipped = [...lead.map((t) => t.id), ...(held ? [held.id] : [])] // держимая — последней, как в прямом пути
+      resumeAt = resume
+    } else {
+      const heldTask = snap.tasks.find((t) => t.id === gate?.taskId) ?? null
+      warning = await mail(
+        `Гейт решён человеком: ${resolution}`,
+        `Человек ответил на гейт «${q}» из панели → ${resolution}. ` +
+          `Закрой гейт командой: orca orchestration gate-resolve --id ${gateId} --resolution ${resolution} --json — ` +
+          `и продолжай флоу по его исходу${heldTask ? ` (удерживаемый шаг «${heldTask.title}»)` : ''}.`
+      )
+    }
+    // Координатор делает это за секунды; дождаться — значит показать человеку реальный итог.
+    const resolved = await waitGateResolved(runId, gateId, coordGate.waitMs)
+    if (resolved && skipped.length > 0) {
+      const stored = (await storageGet<Record<string, unknown>>(`skipped.${runId}`).catch(() => null)) ?? {}
+      const at = Date.now()
+      for (const id of skipped) stored[id] = { at, gateId, goto: resumeAt }
+      await orca.storage.set(`skipped.${runId}`, stored).catch(() => undefined)
     }
     void refresh()
-    return { ok: true as const }
+    return { ok: true as const, by: 'coordinator' as const, resolved, warning, skipped: resolved ? skipped : [], resumeAt }
   })
 
   orca.panels.handle('task.start', async ({ taskId, agent, model, effort, worktree, runId }) => {
@@ -2620,9 +2719,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     everUsed = true
     const snap = await snapshot(runId)
     const byId = new Map(snap.tasks.map((t) => [t.id, t]))
-    if (!byId.has(taskId)) throw new BridgeError(`задача ${taskId} не в ране ${runId}`, 'cli_error')
-    // Мутации — от терминала моста (chat-сессия не объявляема через --from).
-    await bindRun(runId)
+    const task = byId.get(taskId)
+    if (!task) throw new BridgeError(`задача ${taskId} не в ране ${runId}`, 'cli_error')
     // The step itself and everything downstream of it.
     const downstream = new Set<string>([taskId])
     let grew = true
@@ -2636,29 +2734,48 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
       }
     }
+    // Забыть историю попыток и пропуски хвоста: он возвращается в работу.
+    const forgetTail = async (): Promise<void> => {
+      const state = await loadAuto(runId)
+      if (state) {
+        state.stopped = null
+        for (const id of downstream) {
+          delete state.triedAgents?.[id]
+          // состояние может быть неполным (старые раны, раны без ревью) — не падать на нём
+          if (state.verdicts) delete state.verdicts[id]
+        }
+        await saveAuto(runId, state)
+      }
+      const skippedStored = await storageGet<Record<string, unknown>>(`skipped.${runId}`).catch(() => null)
+      if (skippedStored && typeof skippedStored === 'object') {
+        const next: Record<string, unknown> = {}
+        for (const [key, value] of Object.entries(skippedStored ?? {})) if (!downstream.has(key)) next[key] = value
+        await orca.storage.set(`skipped.${runId}`, next).catch(() => undefined)
+      }
+    }
+    if (await coordinatorOf(runId)) {
+      // Ран ведёт координатор — сброс делает он, по письму (run-use от помощника отобрал бы ран).
+      const warning = await mailCoordinator(
+        runId,
+        `Человек перезапустил шаг: ${task.title}`,
+        [
+          `Человек перезапустил шаг «${task.title}» из панели — пропуски с него и хвоста сняты. Верни задачи в работу, по порядку:`,
+          ...[...downstream].map((id, i) => `${i + 1}) orca orchestration task-update --id ${id} --status pending --json`),
+          `Затем продолжай флоу с шага «${task.title}».`
+        ].join('\n')
+      )
+      await forgetTail()
+      void refresh()
+      return { ok: true as const, reset: [...downstream], by: 'coordinator' as const, warning }
+    }
+    // Ран без координатора (легаси-автопилот): сбрасываем сами, от терминала моста.
+    await bindRun(runId)
     for (const id of downstream) {
       await bridge.run(`orca orchestration task-update --id ${shellQuote(id)} --status pending --json`)
     }
-    // Resume the autopilot and forget failover history for the reset tail.
-    const state = await loadAuto(runId)
-    if (state) {
-      state.stopped = null
-      for (const id of downstream) {
-        delete state.triedAgents?.[id]
-        // состояние может быть неполным (старые раны, раны без ревью) — не падать на нём
-        if (state.verdicts) delete state.verdicts[id]
-      }
-      await saveAuto(runId, state)
-    }
-    // Пропуск снят: хвост возвращается в работу — записи о пропуске больше не правда
-    const skippedStored = await storageGet<Record<string, unknown>>(`skipped.${runId}`).catch(() => null)
-    if (skippedStored && typeof skippedStored === 'object') {
-      const next: Record<string, unknown> = {}
-      for (const [key, value] of Object.entries(skippedStored ?? {})) if (!downstream.has(key)) next[key] = value
-      await orca.storage.set(`skipped.${runId}`, next).catch(() => undefined)
-    }
+    await forgetTail()
     void refresh()
-    return { ok: true as const, reset: [...downstream] }
+    return { ok: true as const, reset: [...downstream], by: 'panel' as const, warning: null }
   })
 
   orca.panels.handle('ui.set', async ({ key, value }) => {

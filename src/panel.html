@@ -616,17 +616,33 @@
       }
 
       // ------------------------------------------------------------------ actions
+      const NO_COORDINATOR = 'У рана нет привязанного координатора — продолжать флоу некому. Открой чат координатора и напиши ему выполнить orca orchestration run-use --id <id рана> и продолжать.'
+      // Итог решения гейта — по тому, кто его выполнил. Координатор закрывает гейт сам по письму
+      // из панели (и остаётся координатором рана); рана без координатора закрывает панель.
+      function gateNotice(r, resolution) {
+        const res = esc(resolution)
+        const warning = r && r.warning ? ' ' + esc(String(r.warning).replace(/[.\s]+$/, '')) + '.' : ''
+        const skippedCount = (r && r.skipped ? r.skipped.length : 0)
+        const together = skippedCount > 1 ? ` — вместе с зависимыми (${skippedCount} задач)` : ''
+        if (!r || r.by === 'coordinator') {
+          if (r && !r.resolved) {
+            return (resolution === 'skip' ? 'Пропуск отправлен координатору' : `Решение «${res}» отправлено координатору`) +
+              `, но гейт ещё открыт.${warning} Загляни в чат координатора.`
+          }
+          if (resolution === 'skip') {
+            return `Шаг пропущен координатором${together}. Флоу продолжится ${r && r.resumeAt ? `с шага «${esc(r.resumeAt)}»` : 'со следующего шага'}. Вернуть — «↻ Перезапустить шаг».`
+          }
+          return `Гейт закрыт координатором: ${res}. Флоу продолжается.`
+        }
+        if (resolution === 'skip') return `Шаг пропущен${together}. ${NO_COORDINATOR}`
+        return `Гейт закрыт: ${res}. ${NO_COORDINATOR}`
+      }
       async function resolveGate(gate, resolution) {
         setBusy('гейт ' + short(gate.id, 'gate_').slice(0, 10) + '…')
         try {
-          const r = await req('gate.resolve', { gateId: gate.id, resolution, runId: S.runId, question: gate.question })
+          const r = await req('gate.resolve', { gateId: gate.id, resolution, runId: S.runId, question: gate.question }, 60000)
           S.openGate = null
-          if (resolution === 'skip') {
-            const n = (r && r.skipped ? r.skipped.length : 0)
-            setNotice(`Шаг пропущен${n > 1 ? ` — вместе с зависимыми (${n} задач)` : ''}. Флоу продолжится ${r && r.resumeAt ? `с шага «${esc(r.resumeAt)}»` : 'со следующего шага'}. Пропущенное можно вернуть: «↻ Перезапустить шаг» в его меню.`)
-          } else {
-            setNotice(`Гейт закрыт: ${esc(resolution)}. Координатор держит ход и опрашивает гейт — продолжит сам в течение ~20 секунд. Прошла пара минут тишины — напиши ему в чат: «гейт подтверждён (${esc(resolution)}), продолжай».`)
-          }
+          setNotice(gateNotice(r, resolution))
           await loadState()
         }
         catch (e) { setNotice(esc(e.message || e)) } finally { S.busy = null; render() }
@@ -809,8 +825,11 @@
             'retry-step': async () => {
               setBusy('ретрай с шага')
               try {
-                await req('task.retry', { runId: S.runId, taskId: arg }, 120000)
+                const r = await req('task.retry', { runId: S.runId, taskId: arg }, 120000)
                 delete S.reports[arg]
+                // Координатор сбрасывает шаг сам — по письму из панели, оставаясь координатором рана.
+                if (r && r.by === 'coordinator') setNotice(`Перезапуск шага отправлен координатору — он вернёт шаг и хвост в работу и продолжит с него${r.warning ? '. ' + esc(r.warning) : ''}`)
+                else if (r && r.by === 'panel') setNotice('Шаг и всё, что от него зависит, возвращены в работу. ' + NO_COORDINATOR)
                 await loadState()
               } catch (e) { setNotice(esc(e.message || e)) } finally { S.busy = null; render() }
             },

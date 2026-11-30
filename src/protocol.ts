@@ -212,7 +212,17 @@ declare module 'orca' {
     /** Resolve a pending decision gate. */
     'gate.resolve': {
       input: { gateId: string; resolution: string; runId?: string | null; question?: string | null }
-      output: { ok: true; skipped?: string[]; resumeAt?: string | null }
+      /** `by`: кто закрывает гейт — 'coordinator' (письмо из панели будит его и приносит готовую
+       *  команду; ран остаётся у него) или 'panel' (рана без координатора). `resolved` — гейт
+       *  закрыт к моменту ответа; `warning` — Орка не смогла доставить письмо сейчас. */
+      output: {
+        ok: true
+        by: 'coordinator' | 'panel'
+        resolved: boolean | null
+        warning: string | null
+        skipped: string[]
+        resumeAt: string | null
+      }
     }
     /** Start a ready task's worker; model/effort/worktree optional overrides. */
     'task.start': {
@@ -268,7 +278,12 @@ declare module 'orca' {
     /** Wake the auto-pilot of a stopped run (clears the stop reason). */
     'pilot.resume': { input: { runId: string }; output: { ok: true } }
     /** Retry a Run from a step: resets it and everything downstream; autopilot continues. */
-    'task.retry': { input: { runId: string; taskId: string }; output: { ok: true; reset: string[] } }
+    /** Retry a Run from a step: resets it and everything downstream; the coordinator does it
+     *  by mail from the panel when the run has one, otherwise the panel resets itself. */
+    'task.retry': {
+      input: { runId: string; taskId: string }
+      output: { ok: true; reset: string[]; by: 'coordinator' | 'panel'; warning: string | null }
+    }
     /** The graph editor pushes its current document: parsed locally, no bridge involved. */
     'templates.updated': { input: { projectPath: string; yaml: string }; output: { template: WfTemplate } }
     /** Bind a Run to a project (for runs raised before instantiate recorded it). */

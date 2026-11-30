@@ -50,8 +50,9 @@ const CARDS: Record<string, string> = {
   committer: 'agent: claude\nspec: COMMIT SPEC\n'
 }
 
-function makeHost(opts: { focus?: string; storage?: Record<string, unknown>; workerRead?: string; inbox?: string; workerList?: string; dispatchTimes?: string; tasks?: string; gates?: string; ready?: string; workspaces?: unknown[]; repoPath?: string; workers?: Record<string, string>; dropWorkers?: string[]; runId?: string | (() => string); runList?: string; coordinators?: string; closedTasks?: string } = {}) {
+function makeHost(opts: { focus?: string; storage?: Record<string, unknown>; workerRead?: string; inbox?: string; workerList?: string; dispatchTimes?: string; tasks?: string; gates?: string; ready?: string; workspaces?: unknown[]; repoPath?: string; workers?: Record<string, string>; dropWorkers?: string[]; runId?: string | (() => string); runList?: string; coordinators?: string; closedTasks?: string; mailClosesGate?: boolean; sendAnswer?: string } = {}) {
   let created = 0
+  let mailSent = false // координатору уже отправили письмо из панели
   const createdWorktrees: string[] = [] // что «создала» команда worktree create в этой сцене
   const LS_DIR = '/Users/tester/orca-plugins/workflow-view/workflows'
   const canned = (command: string): string => {
@@ -90,9 +91,13 @@ function makeHost(opts: { focus?: string; storage?: Record<string, unknown>; wor
     // строки, и вторая команда без явного отправителя вживую падает.
     // agent launch несёт бриф с командами флоу (« run-use ») — это не мутация, не гоняем через retry
     const mutationRe = / (run-create|task-create|gate-create|gate-resolve|task-update|worker-start|run-use|send) /
+    // Письмо координатору несёт текст команд в теле — их мутациями помощника не считаем,
+    // важен сам send. Тело может содержать « && », поэтому общее разбиение не годится.
     const withoutSender = command.includes('orca agent launch')
       ? []
-      : command.split(' && ').filter((part) => mutationRe.test(part) && !part.includes('--from'))
+      : command.includes('orchestration send')
+        ? (/--json\s+--from \S+/.test(command) ? [] : ['orchestration send'])
+        : command.split(' && ').filter((part) => mutationRe.test(part) && !part.includes('--from'))
     if (withoutSender.length > 0) {
       throw new Error('no_active_sender_terminal: Could not determine the calling terminal for this orchestration command. Pass --from with your own terminal handle.')
     }
@@ -123,14 +128,19 @@ function makeHost(opts: { focus?: string; storage?: Record<string, unknown>; wor
         }
       })
     }
+    if (command.includes('orchestration send')) {
+      mailSent = true
+      return opts.sendAnswer ?? '{"ok":true,"result":{"messageId":"msg_mail"}}'
+    }
     if (command.includes('gate-list')) {
-      if (opts.gates) return opts.gates
-      return JSON.stringify({
+      // Сцена mailClosesGate: координатор получил письмо из панели и сам закрыл гейт — как вживую (~13 с).
+      const gates = opts.gates ?? JSON.stringify({
         ok: true,
         result: {
           gates: [{ id: 'gate_1', taskId: 'task_b', status: 'pending', question: 'Пускать dev?', options: ['approve', 'request-changes'] }]
         }
       })
+      return opts.mailClosesGate && mailSent ? gates.replace(/("status":\s*)"pending"/, '$1"resolved"') : gates
     }
     if (command.includes('worker-list')) {
       return opts.workerList ?? '{"ok":true,"result":{"workers":[{"dispatchId":"ctx_1","taskId":"task_a","state":"succeeded","agent":"claude"}]}}'
@@ -286,7 +296,7 @@ const spawned = (): string[] => spawnedCommands
 
 async function withWorker(
   fn: (worker: Awaited<ReturnType<typeof mountWorker>>, host: MockHost) => Promise<void>,
-  opts: { focus?: string; storage?: Record<string, unknown>; workerRead?: string; inbox?: string; workerList?: string; dispatchTimes?: string; workspaces?: unknown[]; repoPath?: string; workers?: Record<string, string>; dropWorkers?: string[]; runId?: string | (() => string); runList?: string; coordinators?: string; closedTasks?: string } = {}
+  opts: { focus?: string; storage?: Record<string, unknown>; workerRead?: string; inbox?: string; workerList?: string; dispatchTimes?: string; workspaces?: unknown[]; repoPath?: string; workers?: Record<string, string>; dropWorkers?: string[]; runId?: string | (() => string); runList?: string; coordinators?: string; closedTasks?: string; mailClosesGate?: boolean; sendAnswer?: string } = {}
 ): Promise<void> {
   const host = makeHost(opts)
   const canned = currentCanned as (command: string) => string
@@ -296,6 +306,8 @@ async function withWorker(
     return canned(command)
   }
   main.coordLaunch.bootWaitMs = 5
+  main.coordGate.waitMs = 80
+  main.coordGate.pollMs = 5
   const worker = await mountWorker(main, { host })
   try {
     await fn(worker, host)
@@ -809,6 +821,96 @@ test('skip: «Перезапустить шаг» снимает пропуск 
     const left = host.data().storage['skipped.run_1'] as Record<string, unknown> | undefined
     assert.ok(!left || Object.keys(left).length === 0, 'шаг и его хвост снова в работе: записи о пропуске нет')
   }, skipOpts('commit')))
+
+// ---- решения из панели выполняет координатор ---------------------------------------------------
+// Сцена: у рана есть привязанный координатор (сессия чата). Панель больше не делает run-use:
+// он отбирал бы ран у координатора (consumer_fenced) — письмо уходило помощнику, а координатор
+// получал run_required на каждую мутацию. Решение уходит координатору письмом: Орка доставляет
+// его сообщением в чат и будит координатора, тот закрывает гейт сам (проверено вживую).
+const COORD = 'run_1||sess_coord|2|2' // id | handle | orca-сессия | generation | consumer_generation
+const mailOf = (): string => spawned().find((c) => c.includes('orchestration send')) ?? ''
+const commandsOf = (mail: string): string[] =>
+  mail.split('\n').map((l) => l.trim()).filter((l) => /^\d+\) orca orchestration/.test(l))
+/** Команды, которые помощник выполнил сам, — не считая текста команд внутри письма. */
+const helperMutations = (): string[] =>
+  spawned().filter((c) => !c.includes('orchestration send') && / (gate-resolve|task-update|worker-start) /.test(c))
+
+test('гейт, координатор на месте: approve уходит письмом с готовой командой — без run-use и без gate-resolve от помощника', () =>
+  withWorker(async (worker) => {
+    const r = await worker.request('gate.resolve', { gateId: 'gate_1', resolution: 'approve', runId: 'run_1', question: 'Пускать dev?' })
+    assert.equal(r.by, 'coordinator')
+    assert.equal(r.resolved, true, 'дождались, пока координатор закроет гейт')
+    assert.equal(r.warning, null)
+    const cmds = spawned()
+    assert.ok(!cmds.some((c) => c.includes('run-use')), 'ран остаётся у координатора: помощник его не забирал')
+    assert.equal(helperMutations().length, 0, 'гейт закрывает координатор, а не помощник')
+    const mail = mailOf()
+    assert.ok(mail.includes("--to 'run:run_1'"), 'адрес — ран: Орка доставляет письмо его координатору')
+    assert.ok(mail.includes('Гейт решён человеком: approve'), 'тема называет решение')
+    assert.ok(mail.includes('gate-resolve --id gate_1 --resolution approve'), 'готовая команда — в письме')
+    assert.ok(mail.includes('«Пускать dev?»') && mail.includes('«dev Разработка»'), 'вопрос и удерживаемый шаг — в письме')
+    assert.ok(mail.includes('--from'), 'отправитель — терминал-помощник')
+  }, { coordinators: COORD, mailClosesGate: true }))
+
+test('skip, координатор на месте: письмо с командами по порядку; пропуск записан, когда гейт закрыт', () =>
+  withWorker(async (worker, host) => {
+    const r = await worker.request('gate.resolve', { gateId: 'gate_1', resolution: 'skip', runId: 'run_1' })
+    assert.equal(r.by, 'coordinator')
+    assert.equal(r.resolved, true)
+    assert.equal(r.resumeAt, 'commit')
+    assert.deepEqual(r.skipped, ['task_c', 'task_b2', 'task_b'], 'хвост дальний → ближний, держимая последней')
+    assert.ok(!spawned().some((c) => c.includes('run-use')), 'ран не забирался')
+    assert.equal(helperMutations().length, 0, 'ни одну задачу помощник не закрыл')
+    const commands = commandsOf(mailOf())
+    assert.deepEqual(commands.map((c) => (c.match(/--id ((?:task|gate)_\w+)/) || [])[1]), ['task_c', 'task_b2', 'gate_1'], 'сначала хвост, затем решение гейта')
+    assert.ok(commands[2].includes(' && ') && commands[2].includes('--id task_b '), 'держимая закрыта в одной команде с решением гейта')
+    assert.ok(commands.every((c) => c.includes('ПРОПУЩЕН')), 'закрыть с пометкой ПРОПУЩЕН')
+    const mail = mailOf()
+    assert.ok(mail.includes('НЕ запускай') && mail.includes('«commit»'), 'письмо запрещает запускать пропущенное и называет шаг продолжения')
+    assert.deepEqual(Object.keys(host.data().storage['skipped.run_1'] as object).sort(), ['task_b', 'task_b2', 'task_c'], 'пропуск записан — гейт закрыт')
+  }, { ...skipOpts('commit'), coordinators: COORD, mailClosesGate: true }))
+
+test('координатор не закрыл гейт за отведённое время: ответ честный, пропуск не записан', () =>
+  withWorker(async (worker, host) => {
+    const r = await worker.request('gate.resolve', { gateId: 'gate_1', resolution: 'skip', runId: 'run_1' })
+    assert.equal(r.by, 'coordinator')
+    assert.equal(r.resolved, false, 'письмо ушло, гейт ещё открыт — панель так и скажет')
+    assert.deepEqual(r.skipped, [], 'задачи ещё не закрыты — пропуска нет')
+    assert.equal(host.data().storage['skipped.run_1'], undefined)
+  }, { ...skipOpts('commit'), coordinators: COORD }))
+
+test('Орка не смогла доставить письмо координатору: предупреждение доходит до панели', () =>
+  withWorker(async (worker) => {
+    const r = await worker.request('gate.resolve', { gateId: 'gate_1', resolution: 'approve', runId: 'run_1' })
+    assert.equal(r.by, 'coordinator')
+    assert.match(String(r.warning), /Queued/)
+  }, {
+    coordinators: COORD, mailClosesGate: true,
+    sendAnswer: '{"ok":true,"result":{"messageId":"msg_q","warnings":["Queued. Orca can\'t notify the agent right now"]}}'
+  }))
+
+test('«Перезапустить шаг», координатор на месте: письмо с командами сброса, без run-use', () =>
+  withWorker(async (worker) => {
+    const r = await worker.request('task.retry', { runId: 'run_1', taskId: 'task_b' })
+    assert.equal(r.by, 'coordinator')
+    assert.deepEqual([...r.reset].sort(), ['task_b', 'task_b2', 'task_c', 'task_d'])
+    assert.equal(r.reset[0], 'task_b', 'сброс начинается с самого шага')
+    assert.ok(!spawned().some((c) => c.includes('run-use')), 'ран не забирался')
+    assert.equal(helperMutations().length, 0, 'сброс делает координатор')
+    const commands = commandsOf(mailOf())
+    assert.deepEqual(commands.map((c) => (c.match(/--id (task_\w+)/) || [])[1]), r.reset, 'команды сброса — шаг и весь хвост, в том же порядке')
+    assert.ok(mailOf().includes('Человек перезапустил шаг: dev Разработка'), 'тема называет шаг')
+  }, { ...skipOpts('commit'), coordinators: COORD }))
+
+test('бриф: на гейте — спросить и закончить ход; письмо из панели выполнить; после run_required — снова run-use', () =>
+  raiseDemo(async ({ job }) => {
+    assert.equal(job.status, 'done', job.error ?? '')
+    const launch = spawned().find((c) => c.includes('orca agent launch')) ?? ''
+    assert.ok(launch.includes('ЗАВЕРШИ ХОД'), 'координатор не держит ход на гейте')
+    assert.ok(!launch.includes('sleep 20'), 'десятиминутного опроса больше нет')
+    assert.ok(launch.includes('Гейт решён человеком') && launch.includes('Человек перезапустил шаг'), 'письма из панели — известный протокол')
+    assert.ok(launch.includes('run_required') && launch.includes('consumer_fenced') && launch.includes('run-use --id run_2'), 'восстановление, если ран отвязался')
+  }))
 
 // ---- адрес проекта через симлинк (переезд на другой логин) --------------------------------------
 test('адрес проекта через симлинк: помощник создаётся в воркспейсе проекта, а не selector_not_found', () => {
