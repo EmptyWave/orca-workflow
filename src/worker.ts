@@ -225,27 +225,32 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   /** Задачи рана, закрытые БЕЗ выполнения, — из базы движка, одним запросом. В движке такая
    *  задача completed, а статуса «пропущен» у него нет. Два признака: результат помечен
-   *  «ПРОПУЩЕН» (так закрывает координатор ненужные подшаги и наш пропуск через гейт) либо у
-   *  задачи нет ни одного диспетчера — ни разу не запускалась, что бы ни было написано в
-   *  результате. `note` — начало результата (почему закрыта). База недоступна — пусто: остаётся
-   *  запись плагина `skipped.<run>`. */
+   *  «ПРОПУЩЕН» (так закрывает координатор ненужные подшаги и наш пропуск через гейт) либо
+   *  работа по ней не начиналась — ни своего запуска, ни запуска её частей: задача шага с
+   *  РОЕМ сама не запускается, работу делают её дочерние задачи (--parent), и закрывается она
+   *  сводкой, когда части выполнены, — это выполненный шаг, а не пропущенный. `note` — начало
+   *  результата (почему закрыта). База недоступна — пусто: остаётся запись плагина `skipped.<run>`. */
   async function closedUnstarted(runId: string): Promise<Map<string, { marked: boolean; note: string | null }>> {
     const out = new Map<string, { marked: boolean; note: string | null }>()
     if (!/^run_[A-Za-z0-9]+$/.test(runId)) return out
     try {
       const db = `${homedir()}/Library/Application Support/orca/orchestration.db`
-      const noDispatch = 'NOT EXISTS (SELECT 1 FROM dispatch_contexts d WHERE d.task_id = t.id)'
+      const ownRun = 'EXISTS (SELECT 1 FROM dispatch_contexts d WHERE d.task_id = t.id)'
+      const partRun = 'EXISTS (SELECT 1 FROM tasks k JOIN dispatch_contexts dk ON dk.task_id = k.id WHERE k.parent_id = t.id)'
       const marked = "trim(t.result) LIKE 'ПРОПУЩЕН%'"
       const raw = await bridge.run(
-        `sqlite3 -readonly ${shellQuote(db)} "SELECT t.id, ${marked}, substr(replace(trim(t.result), char(10), ' '), 1, 240), ${noDispatch} FROM tasks t WHERE t.run_id = '${runId}' AND t.status = 'completed' AND (${marked} OR ${noDispatch});"`
+        `sqlite3 -readonly ${shellQuote(db)} "SELECT t.id, ${marked}, substr(replace(trim(t.result), char(10), ' '), 1, 240), ${ownRun}, ${partRun} FROM tasks t WHERE t.run_id = '${runId}' AND t.status = 'completed';"`
       )
       for (const line of raw.split('\n')) {
+        // Столбцы: id | пометка | начало результата (в нём тоже бывает «|») | свой запуск | запуск частей.
         const [id, isMarked, ...rest] = line.split('|')
-        if (!id?.startsWith('task_')) continue
+        if (!id?.startsWith('task_') || rest.length < 2) continue
         const isMarkedRow = isMarked === '1'
-        // Столбцы: id | пометка | начало результата | «без запуска». Причина — третий целиком
-        // (в нём тоже бывает «|») без самой пометки: «ПРОПУЩЕН: почему» → «почему».
-        const note = (rest.slice(0, -1).join('|') || '').replace(isMarkedRow ? /^ПРОПУЩЕН\s*[:—-]?\s*/i : /^\s+/, '')
+        const ownRun = rest[rest.length - 2] === '1'
+        const partRun = rest[rest.length - 1] === '1'
+        if (!isMarkedRow && (ownRun || partRun)) continue // выполнена — сама или частями
+        // Причина — текст без самой пометки: «ПРОПУЩЕН: почему» → «почему».
+        const note = (rest.slice(0, -2).join('|') || '').replace(isMarkedRow ? /^ПРОПУЩЕН\s*[:—-]?\s*/i : /^\s+/, '')
         out.set(id, { marked: isMarkedRow, note: note || null })
       }
     } catch {

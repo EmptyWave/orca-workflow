@@ -62,7 +62,7 @@ function makeHost(opts: { focus?: string; storage?: Record<string, unknown>; wor
       return '{"ok":true,"result":{"terminal":{"handle":"t_coord_session"}}}'
     }
     if (command.includes('FROM tasks t WHERE t.run_id')) {
-      // Задачи, закрытые без запуска: id | результат помечен «ПРОПУЩЕН» (0/1) | начало результата
+      // Закрытые задачи рана: id | результат помечен «ПРОПУЩЕН» (0/1) | начало результата | был свой запуск | был запуск частей
       return opts.closedTasks ?? ''
     }
     if (command.includes('worker-read')) {
@@ -420,6 +420,13 @@ test('закрытая без запуска задача — не «готов�
     assert.equal(byId.task_manual.skipped, true, 'закрыта без единого запуска и без пометки — тоже не выполнена')
     assert.equal(byId.task_manual.skippedBy, 'unstarted')
     assert.equal(byId.task_manual.skipNote, 'сделал сам')
+    // Шаг с роем: задача шага сама не запускается, работу делают её части (--parent) — она выполнена.
+    assert.equal(byId.task_swarm.skipped, false, 'задача шага с роем закрыта сводкой после частей — шаг выполнен, а не пропущен')
+    assert.equal(byId.task_swarm.skippedBy, null)
+    assert.equal(byId.task_swarm.skipNote, null)
+    // Сводка без запущенных частей — работу никто не делал.
+    assert.equal(byId.task_swarm_empty.skipped, true, 'сводка без запущенных частей — работы не было')
+    assert.equal(byId.task_swarm_empty.skippedBy, 'unstarted')
     assert.equal(byId.task_plan.skippedBy, null)
     assert.equal(byId.task_plan.skipNote, null)
   }, {
@@ -428,11 +435,20 @@ test('закрытая без запуска задача — не «готов�
       { id: 'task_ws', title: 'web-search Поиск', status: 'completed' },
       { id: 'task_ba', title: 'ba-review Ревью', status: 'completed' },
       { id: 'task_manual', title: 'commit Коммит', status: 'completed' },
-      { id: 'task_dev', title: 'dev Разработка', status: 'completed' }
+      { id: 'task_dev', title: 'dev Разработка', status: 'completed' },
+      { id: 'task_swarm', title: 'development Разработка', status: 'completed' },
+      { id: 'task_swarm_empty', title: 'tests Тесты', status: 'completed' }
     ] } }),
-    // Запрос движка отвечает только закрытыми без запуска: id | результат помечен «ПРОПУЩЕН» | начало результата
-    closedTasks: 'task_ws|1|ПРОПУЩЕН: optional-подшаг шага plan. Внешний веб-поиск не нужен — задача внутренняя|1\n' +
-      'task_ba|1|ПРОПУЩЕН: optional-подшаг шага plan. БА-дизайна нет|1\ntask_manual|0|сделал сам|1'
+    // id | пометка «ПРОПУЩЕН» | начало результата | был свой запуск | был запуск частей
+    closedTasks: [
+      'task_ws|1|ПРОПУЩЕН: optional-подшаг шага plan. Внешний веб-поиск не нужен — задача внутренняя|0|0',
+      'task_ba|1|ПРОПУЩЕН: optional-подшаг шага plan. БА-дизайна нет|0|0',
+      'task_manual|0|сделал сам|0|0',
+      'task_plan|0|{"provenance":"worker_report","outcome":"succeeded"}|1|0',
+      'task_dev|0|{"provenance":"worker_report","outcome":"succeeded"}|1|0',
+      'task_swarm|0|Шаг development выполнен роем из шести частей|0|1',
+      'task_swarm_empty|0|Сводка: части не понадобились|0|0'
+    ].join('\n')
   }))
 
 test('решение человека по гейту главнее пометки: пропуск через гейт остаётся «решением гейта»', () =>
@@ -443,7 +459,7 @@ test('решение человека по гейту главнее помет�
     assert.equal(t.skippedBy, 'gate')
   }, {
     tasks: '{"ok":true,"result":{"tasks":[{"id":"task_b","title":"dev Разработка","status":"completed"}]}}',
-    closedTasks: 'task_b|1|ПРОПУЩЕН: решение гейта «Пускать dev?» (skip)|1',
+    closedTasks: 'task_b|1|ПРОПУЩЕН: решение гейта «Пускать dev?» (skip)|0|0',
     storage: { 'skipped.run_2': { task_b: { at: 1, gateId: 'gate_1', goto: null } } }
   }))
 
