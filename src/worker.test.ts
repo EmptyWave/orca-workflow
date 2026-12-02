@@ -3,7 +3,7 @@
 import { assert, mockHost, mountWorker, test, type MockHost } from 'orca/testing'
 import * as main from './worker'
 import { mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnHooks } from './bridge'
 
@@ -33,6 +33,12 @@ const b64 = (s: string): string => {
 
 const WS_ROOT = '/Users/tester/orca/workspaces/demo'
 
+// Встроенная библиотека — как у установленного плагина: папка с хешем содержимого внутри Орки.
+const BUNDLED = '/Users/tester/Library/Application Support/orca/plugins/emptywave.workflow-view/abc123/workflows'
+const PROJECT = '/Users/tester/PhpstormProjects/biz.erp'
+// expandHome воркера разворачивает ~ в настоящий домашний каталог машины, где идут тесты.
+const OWN = `${homedir()}/my-templates/workflows`
+
 // Воркспейсы тестового хоста; сцена может подменить список (opts.workspaces).
 const DEFAULT_WORKSPACES = [
           { id: 'w1', kind: 'worktree', name: 'biz.erp', path: '/Users/tester/PhpstormProjects/biz.erp', branch: 'master', project: 'repo:1', hostId: 'local' },
@@ -50,7 +56,7 @@ const CARDS: Record<string, string> = {
   committer: 'agent: claude\nspec: COMMIT SPEC\n'
 }
 
-function makeHost(opts: { focus?: string; storage?: Record<string, unknown>; workerRead?: string; inbox?: string; workerList?: string; dispatchTimes?: string; tasks?: string; gates?: string; ready?: string; workspaces?: unknown[]; repoPath?: string; workers?: Record<string, string>; dropWorkers?: string[]; runId?: string | (() => string); runList?: string; coordinators?: string; closedTasks?: string; mailClosesGate?: boolean; sendAnswer?: string } = {}) {
+function makeHost(opts: { focus?: string; storage?: Record<string, unknown>; workerRead?: string; inbox?: string; workerList?: string; dispatchTimes?: string; tasks?: string; gates?: string; ready?: string; workspaces?: unknown[]; repoPath?: string; workers?: Record<string, string>; dropWorkers?: string[]; runId?: string | (() => string); runList?: string; coordinators?: string; closedTasks?: string; mailClosesGate?: boolean; sendAnswer?: string; settings?: Record<string, unknown>; library?: { bundled?: boolean; own?: string[] }; projectLacks?: string[] } = {}) {
   let created = 0
   let mailSent = false // координатору уже отправили письмо из панели
   const createdWorktrees: string[] = [] // что «создала» команда worktree create в этой сцене
@@ -241,8 +247,17 @@ function makeHost(opts: { focus?: string; storage?: Record<string, unknown>; wor
     }
     if (command.includes('__WF_LS__') && command.includes('base64')) {
       // The whole-directory listing: marker + base64 + end marker per yaml file.
-      const files: Record<string, string> = command.includes('/specialists') || command.includes('/workers')
-        ? Object.fromEntries(Object.entries({ ...CARDS, ...(opts.workers ?? {}) }).filter(([slug]) => !(opts.dropWorkers ?? []).includes(slug)))
+      // Каталог в команде `cd '<dir>'`: карточки проекта (.orca/workers) могут не иметь части
+      // слагов (projectLacks) — их даёт библиотека, как на свежей машине без своих карточек.
+      const cd = (command.match(/cd '([^']+)'/) || [])[1] ?? ''
+      const isCards = command.includes('/specialists') || command.includes('/workers')
+      const lacks = [...(opts.dropWorkers ?? []), ...(cd === `${PROJECT}/.orca/workers` ? opts.projectLacks ?? [] : [])]
+      // Каталог карточек вне проекта — это библиотека (`<lib>/workers`): несуществующий отвечает пусто.
+      // Воркер ищет карточки в `<библиотека без /workflows>/workers` — та же арифметика здесь.
+      const libraries = [...(opts.library?.own ?? []), ...(opts.library?.bundled === false ? [] : [BUNDLED])].map((d) => d.replace(/\/workflows$/, ''))
+      const isMissingLibrary = isCards && cd !== `${PROJECT}/.orca/workers` && !libraries.includes(cd.replace(/\/workers$/, ''))
+      const files: Record<string, string> = isMissingLibrary ? {} : isCards
+        ? Object.fromEntries(Object.entries({ ...CARDS, ...(opts.workers ?? {}) }).filter(([slug]) => !lacks.includes(slug)))
         : { demo: TEMPLATE_YAML }
       const chunks: string[] = []
       for (const [name, content] of Object.entries(files)) {
@@ -256,7 +271,9 @@ function makeHost(opts: { focus?: string; storage?: Record<string, unknown>; wor
       // Spec files still read per cat: answer with a marker per `base64 < '<dir>/<rel>'`.
       const chunks: string[] = []
       for (const match of command.matchAll(/base64 < '([^']+)'/g)) {
-        const rel = match[1].slice(dir.length + 1)
+        const known = [dir, BUNDLED, ...(opts.library?.own ?? [])]
+        const base = known.find((d) => match[1].startsWith(`${d}/`)) ?? dir
+        const rel = match[1].slice(base.length + 1)
         chunks.push(`__FILE__${rel}`)
         const content = rel === 'specs/plan.md' ? 'PLAN SPEC {{objective}}' : 'DEV SPEC {{objective}}'
         chunks.push(b64(content).replace(/(.{76})/g, '$1\n'))
@@ -268,6 +285,7 @@ function makeHost(opts: { focus?: string; storage?: Record<string, unknown>; wor
   currentCanned = canned
   return mockHost({
     storage: opts.storage ?? {},
+    settings: opts.settings,
     results: {
       'workspace.readContext': {
         branch: 'master',
@@ -295,8 +313,8 @@ let currentCanned: ((command: string) => string) | null = null
 const spawned = (): string[] => spawnedCommands
 
 async function withWorker(
-  fn: (worker: Awaited<ReturnType<typeof mountWorker>>, host: MockHost) => Promise<void>,
-  opts: { focus?: string; storage?: Record<string, unknown>; workerRead?: string; inbox?: string; workerList?: string; dispatchTimes?: string; workspaces?: unknown[]; repoPath?: string; workers?: Record<string, string>; dropWorkers?: string[]; runId?: string | (() => string); runList?: string; coordinators?: string; closedTasks?: string; mailClosesGate?: boolean; sendAnswer?: string } = {}
+  fn: (worker: Awaited<ReturnType<typeof mountWorker>>, host: MockHost, ensured: string[]) => Promise<void>,
+  opts: { focus?: string; storage?: Record<string, unknown>; workerRead?: string; inbox?: string; workerList?: string; dispatchTimes?: string; workspaces?: unknown[]; repoPath?: string; workers?: Record<string, string>; dropWorkers?: string[]; runId?: string | (() => string); runList?: string; coordinators?: string; closedTasks?: string; mailClosesGate?: boolean; sendAnswer?: string; settings?: Record<string, unknown>; library?: { bundled?: boolean; own?: string[] }; projectLacks?: string[] } = {}
 ): Promise<void> {
   const host = makeHost(opts)
   const canned = currentCanned as (command: string) => string
@@ -308,13 +326,26 @@ async function withWorker(
   main.coordLaunch.bootWaitMs = 5
   main.coordGate.waitMs = 80
   main.coordGate.pollMs = 5
+  // Библиотека — на швах, без реальной файловой системы: по умолчанию «свежая машина» (своего
+  // каталога нет, встроенная на месте); сцена library задаёт свои каталоги и их отсутствие.
+  const realSeams = { ...main.librarySeams }
+  const dirs = new Set<string>(opts.library?.own ?? [])
+  if (opts.library?.bundled !== false) dirs.add(BUNDLED)
+  const ensured: string[] = []
+  main.librarySeams.bundledDir = () => (opts.library?.bundled === false ? null : BUNDLED)
+  main.librarySeams.exists = (path) => dirs.has(path)
+  main.librarySeams.ensure = (path) => {
+    ensured.push(path)
+    dirs.add(path)
+  }
   const worker = await mountWorker(main, { host })
   try {
-    await fn(worker, host)
+    await fn(worker, host, ensured)
   } finally {
     await worker.deactivate()
     await new Promise((resolve) => setTimeout(resolve, 60))
     spawnHooks.exec = null
+    Object.assign(main.librarySeams, realSeams)
   }
 }
 
@@ -517,14 +548,12 @@ test('settings.save нормализует и пишет настройки; bri
       refreshMs: 500,
       defaultAgent: '  codex '
     })
-    assert.equal(saved.libraryDir, '~/orca-plugins/workflow-view/workflows', 'пустой путь -> дефолт')
+    assert.equal(saved.libraryDir, '', 'пустой путь = встроенная библиотека, а не домашний каталог автора')
+    assert.equal(saved.libraryBundled, true)
+    assert.equal(saved.libraryResolved, BUNDLED)
     assert.equal(saved.refreshMs, 2000, 'интервал зажат снизу')
     assert.equal(saved.defaultAgent, 'codex', 'агент обрезан')
-    assert.deepEqual(host.data().settings, {
-      libraryDir: '~/orca-plugins/workflow-view/workflows',
-      refreshMs: 2000,
-      defaultAgent: 'codex'
-    })
+    assert.deepEqual(host.data().settings, { libraryDir: '', refreshMs: 2000, defaultAgent: 'codex' })
     const read = await worker.request('settings.get')
     assert.equal(read.refreshMs, 2000)
     // Мост одноразовый: сброс просто чистит кэш воркспейсов, лишнего состояния нет.
@@ -532,6 +561,85 @@ test('settings.save нормализует и пишет настройки; bri
     const info = await worker.request('bridge.info')
     assert.equal(info.terminalId, null)
   }))
+
+test('свежая машина: без своего каталога читается встроенная библиотека плагина — и писать в неё нельзя', () =>
+  withWorker(async (worker) => {
+    const got = await worker.request('settings.get')
+    assert.equal(got.libraryBundled, true, 'свой каталог не задан')
+    assert.equal(got.libraryResolved, BUNDLED, 'шаблоны — из папки плагина: она приезжает с установкой')
+    assert.equal(got.libraryMissing, null, 'ничего не вписано — предупреждать не о чем')
+    const listed = await worker.request('template.list', { source: 'library', projectPath: null })
+    assert.equal(listed.templates[0].sourcePath, BUNDLED, 'библиотека не пуста')
+    // «↳ в библиотеку» и удаление — отказ с объяснением: обновление подменяет папку плагина.
+    await assert.rejects(
+      () => worker.request('template.copy', { from: 'project', to: 'library', templateId: 'demo', fromProjectPath: PROJECT, toProjectPath: null }),
+      /встроенная библиотека плагина — только для чтения.*Укажи свой каталог в Настройках/
+    )
+    await assert.rejects(() => worker.request('template.delete', { file: 'demo.workflow.yaml' }), /только для чтения/)
+    assert.ok(!spawned().some((c) => /(^|[;&( ])(cp|rm|mkdir)( |$)/.test(c)), 'во встроенную библиотеку ничего не записано')
+  }))
+
+test('вписанного каталога нет на диске — работает встроенная, Настройки называют пропажу', () =>
+  withWorker(async (worker) => {
+    // До этого исправления (0.4.2 и старше) пустое поле сохранялось путём из домашнего каталога автора.
+    const got = await worker.request('settings.get')
+    assert.equal(got.libraryDir, '~/orca-plugins/workflow-view/workflows', 'вписанное на месте')
+    assert.equal(got.libraryBundled, true, 'каталога нет — читается встроенная, а не пустой список')
+    assert.equal(got.libraryResolved, BUNDLED)
+    assert.equal(got.libraryMissing, `${homedir()}/orca-plugins/workflow-view/workflows`)
+  }, { settings: { libraryDir: '~/orca-plugins/workflow-view/workflows' } }))
+
+test('свой каталог существует — библиотека из него, читать и писать можно', () =>
+  withWorker(async (worker) => {
+    const got = await worker.request('settings.get')
+    assert.equal(got.libraryBundled, false)
+    assert.equal(got.libraryResolved, OWN)
+    assert.equal(got.libraryMissing, null)
+    await worker.request('template.copy', { from: 'project', to: 'library', templateId: 'demo', fromProjectPath: PROJECT, toProjectPath: null })
+    assert.ok(spawned().some((c) => c.includes('cp ') && c.includes(OWN)), 'шаблон скопирован в свой каталог')
+    assert.ok(!spawned().some((c) => c.includes(BUNDLED)), 'встроенную библиотеку не трогали')
+    const listed = await worker.request('template.list', { source: 'library', projectPath: null })
+    assert.equal(listed.templates[0].sourcePath, OWN, 'своя библиотека читается')
+  }, { settings: { libraryDir: '~/my-templates/workflows' }, library: { own: [OWN] } }))
+
+test('settings.save создаёт новый каталог: путь, которого ещё не было, сразу включает свою библиотеку', () =>
+  withWorker(async (worker, host, ensured) => {
+    const saved = await worker.request('settings.save', { libraryDir: '~/my-templates/workflows', refreshMs: 10000, defaultAgent: 'claude' })
+    assert.deepEqual(ensured, [OWN], 'каталог создан при сохранении')
+    assert.equal(saved.libraryBundled, false)
+    assert.equal(saved.libraryResolved, OWN)
+    assert.equal(host.data().settings.libraryDir, '~/my-templates/workflows')
+    // Пустое поле возвращает встроенную.
+    const back = await worker.request('settings.save', { libraryDir: '', refreshMs: 10000, defaultAgent: 'claude' })
+    assert.equal(back.libraryBundled, true)
+    assert.equal(back.libraryResolved, BUNDLED)
+  }))
+
+test('проект без своих карточек: воркеров даёт встроенная библиотека — ран поднимается', () =>
+  withWorker(async (worker) => {
+    const listed = await worker.request('template.list', { source: 'project', projectPath: PROJECT })
+    const tpl = listed.templates.find((t) => t.id === 'demo')
+    assert.deepEqual([...(tpl.missingWorkers ?? [])], [], 'в проекте нет ни одной карточки — хватило встроенных')
+    assert.deepEqual([...(tpl.libraryWorkers ?? [])].sort(), ['committer', 'planner', 'researcher', 'reviewer', 'tester'], 'подмена видна: панель назовёт воркеров из библиотеки')
+    const { jobId } = await worker.request('template.instantiate', {
+      source: 'project', projectPath: PROJECT, templateId: 'demo',
+      objective: 'цель Y', baseBranch: null, worktreeName: 'no-cards-wt', agent: 'claude'
+    })
+    let job: any = null
+    for (let i = 0; i < 60; i++) {
+      await new Promise((r) => setTimeout(r, 50))
+      job = (await worker.request('job.get', { jobId })).job
+      if (job && job.status !== 'running') break
+    }
+    assert.equal(job.status, 'done', job.error ?? '')
+  }, { projectLacks: ['planner', 'researcher', 'reviewer', 'tester', 'committer'] }))
+
+test('нет ни своих карточек, ни встроенной библиотеки — честное «нет карточек» до создания рана', () =>
+  withWorker(async (worker) => {
+    const listed = await worker.request('template.list', { source: 'project', projectPath: PROJECT })
+    const tpl = listed.templates.find((t) => t.id === 'demo')
+    assert.ok((tpl.missingWorkers ?? []).includes('planner'), 'брать карточку неоткуда — шаг назван')
+  }, { projectLacks: ['planner'], library: { bundled: false } }))
 
 test('templates.updated разбирает YAML редактора без моста', () =>
   withWorker(async (worker) => {

@@ -59,10 +59,10 @@
     "settings": [
       {
         "key": "libraryDir",
-        "title": "Library directory (portable workflow templates)",
+        "title": "Library directory (own templates; empty = the plugin's built-in library)",
         "type": "string",
-        "default": "~/orca-plugins/workflow-view/workflows",
-        "placeholder": "~/orca-plugins/workflow-view/workflows"
+        "default": "",
+        "placeholder": "~/workflow-templates"
       },
       {
         "key": "refreshMs",

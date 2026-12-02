@@ -6,10 +6,32 @@ import type { WfGate, WfJob, WfRun, WfSnapshot, WfSpecialist, WfStep, WfTask, Wf
 import { applyPlaceholders, materialize, parseTemplate, rechecksDue, topoUnits } from './workflow'
 import { parseYaml, type YamlValue } from './yaml'
 import { homedir } from 'node:os'
-import { existsSync } from 'node:fs'
+import { existsSync, mkdirSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import type { OrcaWorkerApi } from 'orca/worker'
 
-const DEFAULT_LIBRARY = '~/orca-plugins/workflow-view/workflows'
+/** Встроенная библиотека — `workflows/` и `workers/` в папке самого плагина: они приезжают
+ *  вместе с установкой, поэтому видны на любой машине без настройки. Установленный плагин
+ *  лежит в каталоге с хешем содержимого, и обновление подменяет его целиком — писать во
+ *  встроенную библиотеку нельзя, для своей нужен каталог из настройки `libraryDir`.
+ *  null — воркер загружен не из файла. */
+function bundledLibrary(): string | null {
+  try {
+    const url = (import.meta as unknown as { url?: string }).url
+    if (!url || !url.startsWith('file:')) return null
+    return fileURLToPath(new URL('../workflows', url))
+  } catch {
+    return null
+  }
+}
+
+/** Швы тестов: где встроенная библиотека, что существует и как создаётся каталог. */
+export const librarySeams = {
+  bundledDir: (): string | null => bundledLibrary(),
+  exists: (path: string): boolean => existsSync(path),
+  ensure: (path: string): void => mkdirSync(path, { recursive: true })
+}
+
 const DEFAULT_REFRESH_MS = 10_000
 const MIN_REFRESH_MS = 2_000
 const MAX_REFRESH_MS = 120_000
@@ -1165,13 +1187,43 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   // ---- templates ---------------------------------------------------------------------------------
 
-  async function libraryDir(): Promise<string> {
-    // A local path expansion, no bridge round-trip: reading the library must not depend
-    // on any workspace's focus.
+  /** Откуда взята библиотека: `bundled` — встроенная (только для чтения), иначе свой каталог
+   *  из настройки `libraryDir`. `configured` — что вписано в настройке (пусто = не задано). */
+  type Library = { dir: string; bundled: boolean; configured: string }
+  // A local path expansion, no bridge round-trip: reading the library must not depend
+  // on any workspace's focus.
+  async function resolveLibrary(): Promise<Library> {
     const stored = await orca.settings.get('libraryDir')
-    const raw = typeof stored === 'string' && stored.trim() !== '' ? stored.trim() : DEFAULT_LIBRARY
-    return expandHome(raw)
+    const configured = typeof stored === 'string' ? stored.trim() : ''
+    if (configured !== '') {
+      const dir = expandHome(configured)
+      if (librarySeams.exists(dir)) return { dir, bundled: false, configured }
+    }
+    // Своего каталога нет — не задан или его не существует: работает встроенная библиотека,
+    // а Настройки показывают, что вписанный каталог не найден.
+    const dir = librarySeams.bundledDir()
+    return {
+      dir: dir ?? expandHome('~/.orca/workflow-view/workflows'),
+      bundled: dir !== null,
+      configured
+    }
   }
+  async function libraryDir(): Promise<string> {
+    return (await resolveLibrary()).dir
+  }
+  const READONLY_LIBRARY =
+    'встроенная библиотека плагина — только для чтения: её заменяет обновление. Укажи свой каталог в Настройках («Каталог библиотеки шаблонов») и повтори'
+  /** Запись в библиотеку (копирование шаблона, удаление) — только в свой каталог. */
+  async function writableLibrary(): Promise<string> {
+    const lib = await resolveLibrary()
+    if (lib.bundled) throw new BridgeError(READONLY_LIBRARY, 'cli_error')
+    return lib.dir
+  }
+  // Строка в `orca plugin logs`: какая библиотека в работе — первое, что смотрят, если
+  // «шаблонов нет».
+  void resolveLibrary()
+    .then((lib) => orca.log(`библиотека шаблонов: ${lib.dir}${lib.bundled ? ' (встроенная, только для чтения)' : ''}`))
+    .catch(() => undefined)
 
   async function workflowsDir(source: 'library' | 'project', projectPath: string | null): Promise<string> {
     if (source === 'library') return libraryDir()
@@ -1266,10 +1318,18 @@ export default function activate(orca: OrcaWorkerApi): void {
       const resolved = resolveSteps(template, specialists, {})
       template.steps = resolved
       const known = new Set(specialists.map((sp) => sp.slug))
-      const missing = [...resolved, ...resolved.flatMap((st) => st.sub ?? [])]
-        .filter((st) => st.specialist && !known.has(st.specialist) && !st.agent)
+      const missingAndFound = [...resolved, ...resolved.flatMap((st) => st.sub ?? [])].filter((st) => st.specialist !== null && st.specialist !== undefined)
+      const missing = missingAndFound
+        .filter((st) => !known.has(st.specialist as string) && !st.agent)
         .map((st) => st.specialist as string)
       template.missingWorkers = [...new Set(missing)]
+      // Проектный шаблон: воркеры, у которых нет карточки в проекте, работают библиотечной —
+      // панель называет их, чтобы подмена не была тайной.
+      const originOf = new Map(specialists.map((sp) => [sp.slug, sp.origin]))
+      template.libraryWorkers =
+        source === 'project'
+          ? [...new Set(missingAndFound.filter((st) => st.specialist && originOf.get(st.specialist) === 'library').map((st) => st.specialist as string))]
+          : []
     }
     // Resolve specFile contents in one more round-trip when any template uses them.
     const specDirs = Object.keys(specFiles)
@@ -1311,6 +1371,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     const seenSlugs = new Set<string>()
     for (const dir of dirs) {
       let listing = ''
+      // Откуда карточка: проект или библиотека. Проектная карточка побеждает библиотечную
+      // с тем же именем; шаги без проектной карточки работают библиотечной — панель их называет.
+      const origin: WfSpecialist['origin'] = root !== null && dir === `${root}/.orca/workers` ? 'project' : 'library'
       try {
         listing = await bridge.run(
           `cd ${shellPath(dir)} 2>/dev/null && find . -type f -name '*.yaml' | sort | while read -r f; do echo "__WF_LS__$f"; base64 < "$f"; echo __WF_LE__; done; true`
@@ -1350,10 +1413,11 @@ export default function activate(orca: OrcaWorkerApi): void {
                   // `prompt:` is the card key; `spec:` is the legacy spelling still used by
                   // the shipped demo cards and older projects — read both.
                   spec: typeof raw.prompt === 'string' ? raw.prompt : typeof raw.spec === 'string' && raw.spec !== '' ? raw.spec : null,
-                  error: null
+                  error: null,
+                  origin
                 })
           } catch (error) {
-            out.push({ slug, agent: 'claude', model: null, effort: null, swarm: { enabled: false, limit: null }, fallback: [], spec: null, error: message(error) })
+            out.push({ slug, agent: 'claude', model: null, effort: null, swarm: { enabled: false, limit: null }, fallback: [], spec: null, error: message(error), origin })
           }
         }
       }
@@ -2333,7 +2397,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     const template = templates.find((t) => t.id === templateId)
     if (!template) throw new BridgeError(`шаблон "${templateId}" не найден`, 'cli_error')
     const fromDir = template.sourcePath as string
-    const toDir = await workflowsDir(to, toProjectPath ?? null)
+    // Встроенную библиотеку только читают: копировать «в библиотеку» и удалять из неё можно,
+    // лишь когда в настройке задан свой каталог.
+    const ownLibrary = to === 'library' ? await writableLibrary() : null
+    const toDir = ownLibrary ?? (await workflowsDir(to, toProjectPath ?? null))
     // Библиотечный шаблон должен быть самодостаточным: карточки воркеров флоу
     // (по всем шагам и подшагам) копируются в <lib>/workers, если их там ещё нет.
     let copiedCards = 0
@@ -2346,7 +2413,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       slugs.delete('')
       if (slugs.size > 0) {
         const projWorkers = `${(fromProjectPath ?? '').replace(/\/+$/, '')}/.orca/workers`
-        const libWorkers = (await libraryDir()).replace(/\/workflows$/, '/workers')
+        const libWorkers = (ownLibrary as string).replace(/\/workflows$/, '/workers')
         const names = [...slugs].map((x) => `-name ${shellQuote(`${x}.yaml`)}`).join(' -o ')
         try {
           const found = await bridge.run(`find ${shellQuote(projWorkers)} \( ${names} \) 2>/dev/null`)
@@ -2383,7 +2450,7 @@ export default function activate(orca: OrcaWorkerApi): void {
    *  Проектные шаблоны удаляются руками/редактором — тут только library. */
   orca.panels.handle('template.delete', async ({ file }) => {
     everUsed = true
-    const libDir = await libraryDir()
+    const libDir = await writableLibrary()
     const name = String(file ?? '').split('/').pop() ?? ''
     if (!/^[-a-zA-Z0-9_.]+\.workflow\.yaml$/.test(name)) throw new BridgeError('это не файл шаблона библиотеки', 'cli_error')
     await bridge.run(`rm ${shellQuote(`${libDir}/${name}`)}`)
@@ -2467,24 +2534,41 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { job: jobs[jobId] ?? null }
   })
 
-  orca.panels.handle('settings.get', async () => {
-    const library = await orca.settings.get('libraryDir')
+  /** Настройки для вкладки «Настройки»: `libraryDir` — что вписано (пусто = встроенная
+   *  библиотека плагина), `libraryResolved` — что реально читается. */
+  async function settingsShape() {
     const agent = await orca.settings.get('defaultAgent')
+    const lib = await resolveLibrary()
     return {
-      libraryDir: typeof library === 'string' && library.trim() !== '' ? library.trim() : DEFAULT_LIBRARY,
+      libraryDir: lib.configured,
       refreshMs: clampRefresh(await orca.settings.get('refreshMs')),
-      defaultAgent: typeof agent === 'string' && agent.trim() !== '' ? agent.trim() : 'claude'
+      defaultAgent: typeof agent === 'string' && agent.trim() !== '' ? agent.trim() : 'claude',
+      libraryResolved: lib.dir,
+      libraryBundled: lib.bundled,
+      /** Вписанный каталог, которого нет на диске — из-за него работает встроенная. */
+      libraryMissing: lib.bundled && lib.configured !== '' ? expandHome(lib.configured) : null
     }
-  })
+  }
+
+  orca.panels.handle('settings.get', async () => settingsShape())
 
   orca.panels.handle('settings.save', async (input) => {
-    const libraryDir = input.libraryDir.trim() !== '' ? input.libraryDir.trim() : DEFAULT_LIBRARY
+    const libraryDir = input.libraryDir.trim()
     const defaultAgent = input.defaultAgent.trim() !== '' ? input.defaultAgent.trim() : 'claude'
     const refreshMs = clampRefresh(input.refreshMs)
     await orca.settings.set('libraryDir', libraryDir)
     await orca.settings.set('refreshMs', refreshMs)
     await orca.settings.set('defaultAgent', defaultAgent)
-    return { libraryDir, refreshMs, defaultAgent }
+    // Новый каталог создаём сразу: «сохранить» с путём, которого ещё нет, не должно
+    // молча оставлять встроенную библиотеку. Не вышло — Настройки покажут, что каталога нет.
+    if (libraryDir !== '') {
+      try {
+        librarySeams.ensure(expandHome(libraryDir))
+      } catch {
+        // каталог не создан — settings.get ответит libraryMissing
+      }
+    }
+    return settingsShape()
   })
 
   orca.panels.handle('templates.updated', async ({ projectPath, yaml }) => {

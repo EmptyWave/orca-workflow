@@ -559,12 +559,16 @@
         finally { tplInFlight = false }
         render()
       }
+      let cfgLoading = false
       async function loadSettings() {
+        if (cfgLoading) return
+        cfgLoading = true
         try {
           S.cfg = await req('settings.get', undefined, 10000)
           if (!S.agent) S.agent = S.cfg.defaultAgent
           S.bridge = (await req('bridge.info', undefined, 10000)).terminalId
         } catch { /* extras, not required */ }
+        finally { cfgLoading = false }
         render()
       }
       const BRANCH_TITLE = 'Пусто — Orca сам даст ветку <логин>/<имя-ворктри>; заполнено — точное имя ветки без логина'
@@ -1357,23 +1361,38 @@
         if (S.models === undefined) { S.models = null; void loadModels().then(() => render()) }
         if (workspacesStale()) refreshWorkspaces()
         const effSource = S.tplFellBack ? 'library' : S.tplSource
+        // Встроенная библиотека (папка плагина) — только для чтения: ✕ и «↳ в библиотеку» глушим.
+        // Настройки подгружаем один раз — они нужны только этим кнопкам и подписи.
+        if (!S.cfg) void loadSettings()
+        const libReadOnly = !!S.cfg?.libraryBundled
         const header = `<div class="rowline" style="margin-bottom:8px">
           <select data-bind-select="tplSource" style="flex:1">
             <option value="project"${S.tplSource === 'project' ? ' selected' : ''}>Проект (.orca/workflows)</option>
             <option value="library"${S.tplSource === 'library' ? ' selected' : ''}>Библиотека</option>
           </select>
           <button class="btn ghost" data-act="refresh-tpl" title="Перечитать">${ICON.refresh}</button></div>`
-        const project = !S.project && !S.tplFellBack
-          ? `<div class="callout warning">Проект не найден — открой workspace репозитория в Orca.</div>`
-          : `<div class="rowline spread" style="margin-bottom:8px">
-              ${S.project ? `<span class="chip">Проект: ${esc(S.project.name)}</span>` : '<span></span>'}
+        // Чип библиотеки — в каждой развилке: и с проектом, и без него (свежая машина без
+        // выбранного проекта видит библиотеку первой).
+        const libChip = effSource === 'library'
+          ? `<span class="chip" title="Шаблоны и карточки воркеров читаются из: ${esc(S.cfg?.libraryResolved ?? '…')}">${libReadOnly ? 'встроенная библиотека · только для чтения' : 'своя библиотека'}</span>`
+          : ''
+        const project = S.project
+          ? `<div class="rowline spread" style="margin-bottom:8px">
+              <span class="chip">Проект: ${esc(S.project.name)}</span>
               ${S.tplFellBack ? '<span class="chip">не в проекте — показана библиотека</span>' : ''}
+              ${libChip}
             </div>`
+          : effSource === 'project'
+            ? `<div class="callout warning">Проект не найден — открой workspace репозитория в Orca.</div>`
+            : `<div class="rowline spread" style="margin-bottom:8px">
+                ${S.tplFellBack ? '<span class="chip">не в проекте — показана библиотека</span>' : '<span></span>'}
+                ${libChip}
+              </div>`
         if (!S.templates) { void loadTemplates(); return header + project + stuck('шаблоны') }
         if (S.templates.length === 0) {
           return header + project + (effSource === 'project'
             ? `<div class="empty">В проекте нет шаблонов (.orca/workflows пуст). Скопируй из библиотеки: источник «Библиотека» → «↳ в проект».</div>`
-            : `<div class="empty">В библиотеке нет шаблонов — добавь ${'{'}id}.workflow.yaml в её каталог (Настройки).</div>`)
+            : `<div class="empty">В библиотеке нет шаблонов${S.cfg?.libraryResolved ? ' (' + esc(S.cfg.libraryResolved) + ')' : ''} — положи в неё {id}.workflow.yaml или смени каталог в Настройках.</div>`)
         }
         const tpl = S.templates.find((t) => t.id === S.tplId) ?? S.templates[0]
         const tplSelect = `<div class="rowline" style="margin-bottom:8px">
@@ -1383,6 +1402,10 @@
           <button class="btn ghost" data-act="edit-tpl" title="Открыть в граф-редакторе">${ICON.pencil}</button></div>`
 
         let preview
+        // Воркеры без карточки в проекте работают библиотечной — заметка над шагами, не вместо них.
+        const libraryNote = (tpl.libraryWorkers ?? []).length > 0
+          ? `<div class="callout" title="В проекте нет своих карточек для этих воркеров — шаги работают карточками из библиотеки. Свою карточку положи в .orca/workers/ с тем же именем.">Карточек нет в проекте — из библиотеки: ${esc((tpl.libraryWorkers ?? []).join(', '))}</div>`
+          : ''
         if (tpl.error) preview = `<div class="callout danger">Шаблон не читается: ${esc(tpl.error)}</div>`
         else if ((tpl.missingWorkers ?? []).length > 0) preview = `<div class="callout warning">Нет карточек воркеров: ${esc(tpl.missingWorkers.join(', '))} — ран не поднять, пока не создашь их.</div>`
         else {
@@ -1409,14 +1432,14 @@
               : ''
             return [main, subs, gate]
           }).join('')
-          preview = `<div class="steps">${rows}</div>`
+          preview = libraryNote + `<div class="steps">${rows}</div>`
         }
 
         return header + project + tplSelect +
           `<div class="card"><h2>${esc(tpl.title || tpl.id)}</h2>
             <div class="rowline" style="align-items:center;gap:6px;margin-bottom:6px">
               <div class="tiny muted">${esc(tpl.id)} · ${esc(tpl.file)}</div>
-              ${effSource === 'library'
+              ${effSource === 'library' && !libReadOnly
                 ? (S.armedDel === `tpl:${tpl.file}`
                     ? `<button class="btn mini" data-act="tpl-del:${esc(tpl.file)}" style="color:var(--orca-destructive,#f85149);border-color:var(--orca-destructive,#f85149)">удалить из библиотеки?</button>`
                     : `<button class="btn ghost mini" data-act="tpl-del:${esc(tpl.file)}" title="Удалить файл шаблона из библиотеки">✕</button>`)
@@ -1458,7 +1481,7 @@ ${S.modelOpen ? `              <div class="ctxlist">
             </div>
             <div class="rowline" style="margin-top:9px; flex-wrap:wrap">
               ${raiseButton(tpl)}
-              ${effSource === 'library' ? `<button class="btn" data-act="copy-project">↳ в проект</button>` : `<button class="btn" data-act="copy-library">↳ в библиотеку</button>`}
+              ${effSource === 'library' ? `<button class="btn" data-act="copy-project">↳ в проект</button>` : `<button class="btn" data-act="copy-library"${libReadOnly ? ' disabled title="Встроенная библиотека только для чтения — задай свой каталог в Настройках"' : ''}>↳ в библиотеку</button>`}
             </div>
             ${raiseCard()}</div>`
       }
@@ -1530,10 +1553,18 @@ ${S.modelOpen ? `              <div class="ctxlist">
       }
 
       // ---- settings view
+      /** Какая библиотека читается прямо сейчас — и почему, если вписанный каталог не работает. */
+      function libraryNote(cfg) {
+        const bundled = 'Встроенная библиотека — шаблоны и карточки из папки плагина, только для чтения (её подменяет обновление). Свои шаблоны: укажи здесь каталог и жми «↳ в библиотеку» в проекте.'
+        if (cfg.libraryMissing) return `Каталога «${esc(cfg.libraryMissing)}» нет на диске — работает встроенная библиотека: <code>${esc(cfg.libraryResolved)}</code>. ${bundled}`
+        if (cfg.libraryBundled) return `${bundled} Сейчас: <code>${esc(cfg.libraryResolved)}</code>`
+        return `Своя библиотека: <code>${esc(cfg.libraryResolved)}</code>`
+      }
       function viewSettings() {
         if (!S.cfg) { void loadSettings(); return `<div class="skeleton" style="width:60%"></div><div class="skeleton" style="width:80%"></div>` }
         return `<div class="card"><h2>Настройки</h2>
-          <label class="f"><span>Каталог библиотеки шаблонов</span><input data-bind="cfg.libraryDir" value="${esc(S.cfg.libraryDir)}"/></label>
+          <label class="f"><span>Каталог библиотеки шаблонов</span><input data-bind="cfg.libraryDir" value="${esc(S.cfg.libraryDir)}" placeholder="пусто — встроенная библиотека плагина"/></label>
+          <div class="tiny muted" style="margin:-4px 0 8px">${libraryNote(S.cfg)}</div>
           <div class="grid2">
             <label class="f" title="как часто воркер перечитывает ран (2000–120000)"><span>Опрос ранов, мс</span><input type="number" data-bind="cfg.refreshMs" value="${esc(S.cfg.refreshMs)}"/></label>
             <label class="f"><span>Агент по умолчанию</span><input data-bind="cfg.defaultAgent" value="${esc(S.cfg.defaultAgent)}"/></label>

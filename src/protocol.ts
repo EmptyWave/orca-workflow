@@ -114,6 +114,19 @@ export type WfJob = {
   error: string | null
 }
 
+export type WfSettings = {
+  /** Вписанный каталог библиотеки; пусто — встроенная библиотека плагина. */
+  libraryDir: string
+  refreshMs: number
+  defaultAgent: string
+  /** Каталог, который воркер читает прямо сейчас. */
+  libraryResolved: string
+  /** Встроенная библиотека: только для чтения. */
+  libraryBundled: boolean
+  /** Вписанный каталог, которого нет на диске — из-за него работает встроенная. */
+  libraryMissing: string | null
+}
+
 /** Рой: разрешены ли параллельные инстансы воркера и сколько их максимум.
  *  Отсутствие swarm в карточке = рой выключен (один живой инстанс). */
 export type WfSwarm = { enabled: boolean; limit: number | null }
@@ -174,6 +187,8 @@ export type WfSpecialist = {
   error: string | null
   /** Swarm: concurrent instances of this worker allowed in one run. */
   swarm: WfSwarm
+  /** Откуда карточка: '.orca/workers' проекта или библиотека. */
+  origin?: 'project' | 'library'
 }
 
 export type WfTemplate = {
@@ -186,6 +201,9 @@ export type WfTemplate = {
   error: string | null
   /** Step workers with no card in .orca/workers — the template needs them before a run. */
   missingWorkers: string[]
+  /** Проектный шаблон: воркеры без карточки в проекте — работают карточкой из библиотеки.
+   *  Пусто для шаблонов самой библиотеки. */
+  libraryWorkers?: string[]
 }
 
 declare module 'orca' {
@@ -256,14 +274,12 @@ declare module 'orca' {
     }
     /** Jobs (long operations) keyed by id. */
     'job.get': { input: { jobId: string }; output: { job: WfJob | null } }
-    /** Plugin settings the Settings tab shows and saves. */
-    'settings.get': {
-      output: { libraryDir: string; refreshMs: number; defaultAgent: string }
-    }
-    'settings.save': {
-      input: { libraryDir: string; refreshMs: number; defaultAgent: string }
-      output: { libraryDir: string; refreshMs: number; defaultAgent: string }
-    }
+    /** Plugin settings the Settings tab shows and saves. `libraryDir` — вписанный каталог
+     *  библиотеки: пусто = встроенная библиотека плагина (`workflows/` и `workers/` в его
+     *  папке). `libraryResolved` — что реально читается; `libraryBundled` — читать можно,
+     *  писать (копировать «в библиотеку», удалять) нельзя: обновление подменяет папку плагина. */
+    'settings.get': { output: WfSettings }
+    'settings.save': { input: { libraryDir: string; refreshMs: number; defaultAgent: string }; output: WfSettings }
     /** Specialists of a project (.orca/specialists) — the editor's dropdowns and manager. */
     'workers.list': { input: { projectPath: string }; output: { workers: WfSpecialist[] } }
     /** Create or update one specialist file; slug names the file. */

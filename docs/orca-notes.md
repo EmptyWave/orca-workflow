@@ -72,6 +72,32 @@ components-панелей, не HTML. Анализ картинки модель
   по **displayName** (поля name нет). Аргументы-алиасы (opus→glm-5.3) — смотри подписи,
   окно контекста у алиаса может быть меньше (1M — отдельный id `glm-5[1m]`-стиля).
 
+## Установка плагина (проверено на Orca 1.4.286)
+
+- `orca plugin install owner/repo` — это HTTPS github.com; без версии ставится новейший тег
+  `vX.Y.Z`, пин на коммит. SSH-адрес (`git@…`) требует ключа на хосте Орки (`git_auth_failed`).
+- Плагин с кодом ставится в два шага: без `--approve` → exit 3, `approval_required`,
+  «Nothing was installed», а в выводе — готовая команда с отпечатком `ap1-…`. Отпечаток привязан
+  к плагину, версии, файлам и доступам: каждый релиз — новый (`approval_stale`). Текст отказа
+  безопасно посмотреть на любом не установленном плагине из community-каталога: ничего не пишется.
+- Установленная копия: `~/Library/Application Support/orca/plugins/<publisher.id>/<hash>/` —
+  репозиторий целиком (вместе с `workflows/` и `workers/`) и файл `current` рядом.
+- `orca plugin update <key>`: тег → новейший тег; одобрение сохраняется, если доступ не вырос.
+- `orca plugin system on|off` — тот же переключатель, что Settings → Plugins → «Turn on plugins».
+- Статусы `orca plugin list`: running | idle | pending (ждёт одобрения) | disabled | errored | invalid.
+- Исходники CLI читаемые: `app.asar.unpacked/out/cli/plugins/*.js` и `out/shared/plugins/**`
+  внутри Orca.app — там точные тексты и коды (`approval_required`, `git_auth_failed`,
+  `plugin_system_disabled`, `plugin_invalid`, …).
+
+## Воркер как модуль
+
+- Воркер — ESM: `import.meta.url` = `file://<папка плагина>/src/worker.ts` (для dev-копии —
+  dev-папка, для установленной — её каталог с хешем), есть `import.meta.dirname`; `__dirname`
+  не определён, `process.cwd()` = `/`. По этому адресу плагин находит собственную папку
+  (встроенная библиотека).
+- `import.meta` целиком не проходит через IPC ответа хендлера (там функция `resolve`) —
+  возвращать только строку `url`.
+
 ## Селекторы и мелочи
 
 - worktree-селектор: `path:<p>`, `id:<repoId>::<path>`, `name:<displayName>` (может быть
