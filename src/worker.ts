@@ -8,6 +8,7 @@ import { parseYaml, type YamlValue } from './yaml'
 import { homedir } from 'node:os'
 import { existsSync, mkdirSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
+import * as zlib from 'node:zlib'
 import type { OrcaWorkerApi } from 'orca/worker'
 
 /** Встроенная библиотека — `workflows/` и `workers/` в папке самого плагина: они приезжают
@@ -43,6 +44,22 @@ function clampRefresh(value: unknown): number {
 }
 
 type Envelope<T> = { ok: boolean; result: T; error?: { message?: string } }
+
+/** Ответ `orca agent launch --json` (result). Orca ≥ 1.4.287 кладёт хендл терминала в
+ *  `outcome.handle` и отчитывается о промте; раньше хендл был в `terminal.handle`. */
+type OrcaLaunchResult = {
+  outcome?: { kind?: string; handle?: string }
+  terminal?: { handle?: string }
+  terminalId?: string
+  prompt?: { delivery?: string; outcome?: string }
+}
+/** `prompt.outcome` запуска, при котором Орка считает промт доставленным (её руководство по
+ *  handoff): `journaled` — сессия-чат, `handed-to-terminal` — терминал. */
+const PROMPT_DELIVERED = new Set(['journaled', 'handed-to-terminal'])
+/** Заголовок вкладки голого шелла: так называется терминал, в котором агент не поднялся.
+ *  Агенты называют вкладку по-разному (Claude Code — собой, antigravity — «Terminal 2»),
+ *  поэтому положительный список имён здесь не годится — только отрицательный. */
+const BARE_SHELL_TITLE = /^(|terminal(\s*\d+)?|shell|zsh|bash|sh|fish|cmd|powershell|pwsh)$/i
 
 function shellQuote(text: string): string {
   return `'${text.replace(/'/g, "'\\''")}'`
@@ -1824,25 +1841,35 @@ export default function activate(orca: OrcaWorkerApi): void {
             const coordModel = coordinator?.model ?? null
             const coordEffort = coordModel ? coordinator?.effort ?? null : null
             for (let attempt = 0; attempt < 2; attempt++) {
+              // Отказ команды (неизвестный агент, нет воркспейса) летит дальше — как и раньше.
               const out = await bridge.run(
                 `orca agent launch --agent ${shellQuote(coordinator?.agent ?? input.agent)} --worktree ${shellQuote(selector)} --prompt ${shellQuote(brief)}${
                   coordModel ? ` --model ${shellQuote(coordModel)}` : ''
                 }${coordEffort ? ` --effort ${shellQuote(coordEffort)}` : ''} --focus --json`,
                 60_000
               )
-              let handle = ''
+              let result: OrcaLaunchResult | undefined
               try {
-                const parsed = JSON.parse(out.slice(out.indexOf('{'), out.lastIndexOf('}') + 1)) as { result?: { terminal?: { handle?: string }, terminalId?: string } }
-                handle = parsed.result?.terminal?.handle ?? parsed.result?.terminalId ?? ''
+                result = (JSON.parse(extractJson(out)) as Envelope<OrcaLaunchResult>).result
               } catch {
-                // без хендла — просто доверяем запуску
+                // не-JSON ответ — без хендла, доверяем запуску
               }
+              // Хендл — из outcome.handle (Orca ≥ 1.4.287); раньше он лежал в terminal.handle.
+              const handle = result?.outcome?.handle ?? result?.terminal?.handle ?? result?.terminalId ?? ''
               if (handle === '') return handle
+              // Доставку промта подтверждает сама Орка: `prompt.outcome` `journaled` (чат) или
+              // `handed-to-terminal` (терминал) — «промт доставлен» по её же руководству.
+              // Прежняя проверка сверяла заголовок вкладки со списком имён агентов: antigravity
+              // вкладку не переименовывает («Terminal 2») — живую сессию закрыли бы и запускали заново.
+              if (result?.prompt?.outcome && PROMPT_DELIVERED.has(result.prompt.outcome)) return handle
               await sleep(coordLaunch.bootWaitMs)
+              // Без подтверждения из ответа смотрим терминал: Орка привязывает его к агенту
+              // (agentIdentity). Не привязан и выглядит голым шеллом — промт упал мимо агента,
+              // закрываем и повторяем; всё прочее (в т.ч. старая Орка с именем агента в заголовке) — верим.
               try {
-                const listing = await bridge.json<{ result?: { terminals?: Array<{ handle?: string; title?: string }> } }>('orca terminal list --json')
+                const listing = await bridge.json<{ result?: { terminals?: Array<{ handle?: string; title?: string; agentIdentity?: string }> } }>('orca terminal list --json')
                 const term = (listing.result?.terminals ?? []).find((t) => t.handle === handle)
-                if (!term || /claude|codex|agent|zcode|opencode/i.test(term.title ?? '')) return handle
+                if (!term || term.agentIdentity || !BARE_SHELL_TITLE.test((term.title ?? '').trim())) return handle
                 await bridge.run(`orca terminal close --terminal ${handle} || true`)
               } catch {
                 return handle
@@ -1862,7 +1889,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           await saveJob(job, run.runId)
         } catch (error) {
           // The run exists and tasks are materialized; a failed launch leaves it to the panel.
-          job.error = `координатор не поднялся: ${causeOf(error)}. Ран готов, водитель поднимается вручную: открой claude в ворктри рана и дай ему две команды — (1) orca orchestration run-use --id ${run.runId} --json  (2) прочитай ${briefRelPath(run.runId)} и веди флоу по нему`
+          job.error = `координатор не поднялся: ${causeOf(error)}. Ран готов, водитель поднимается вручную: открой ${coordinator?.agent ?? input.agent} в ворктри рана и дай ему две команды — (1) orca orchestration run-use --id ${run.runId} --json  (2) прочитай ${briefRelPath(run.runId)} и веди флоу по нему`
           await saveJob(job, run.runId)
         }
         job.step = 'done'
@@ -2364,12 +2391,14 @@ export default function activate(orca: OrcaWorkerApi): void {
       // индекс недоступен — раны и терминалы остаются
     }
     try {
-      const listing = await bridge.json<{ result?: { terminals?: Array<{ handle?: string; title?: string; worktreeId?: string }> } }>('orca terminal list --json')
+      const listing = await bridge.json<{ result?: { terminals?: Array<{ handle?: string; title?: string; worktreeId?: string; agentIdentity?: string }> } }>('orca terminal list --json')
       const seen = new Set<string>()
       for (const t of listing.result?.terminals ?? []) {
         const wt = t.worktreeId ?? ''
         if (wt === '' || wt.endsWith('/projects/chat')) continue
-        if (!/claude|codex|agent|zcode|opencode|glm/i.test(t.title ?? '')) continue
+        // Сессия агента — та, что Орка привязала к агенту (agentIdentity: id агента); без поля
+        // (старая Орка) — заголовок. Списка имён в заголовке мало: antigravity в него не входил.
+        if (!t.agentIdentity && !/claude|codex|agent|zcode|opencode|glm|antigravity/i.test(t.title ?? '')) continue
         const wtName = wt.split('/').pop() ?? ''
         if (wtName === '' || seen.has(wtName)) continue
         // собственный терминал-помощник моста — не сессия-донор
@@ -2915,29 +2944,73 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
 
-  /** Available models from Orca's agent catalog (per agent, as discovered on this machine):
-   *  what a proxy actually resolves — the ids a worker card's `model:` may use. */
-  let modelsCache: { at: number; models: Array<{ id: string; label: string; agent: string }> } | null = null
-  orca.panels.handle('models.list', async () => {
-    everUsed = true
-    if (modelsCache && Date.now() - modelsCache.at < 300_000) return { models: modelsCache.models }
+  // ---- агенты и модели -------------------------------------------------------------------------
+
+  type CatalogModel = { id: string; label: string; agent: string }
+  type InstalledAgent = { id: string; name: string; default: boolean }
+  /** Строка каталога моделей Орки (`agent-model-catalog.db`). Свежие записи (Orca ≥ 1.4.287)
+   *  лежат сжатыми — `z1:` + zstd в base64, — старые обычным JSON. Неразборчивая строка
+   *  пропускается: список моделей не должен падать из-за формата чужой базы. */
+  function catalogDoc(row: string): { agent?: unknown; discovered?: { models?: unknown } } | null {
+    try {
+      const text = row.startsWith('z1:')
+        ? typeof zlib.zstdDecompressSync === 'function'
+          ? zlib.zstdDecompressSync(Buffer.from(row.slice(3), 'base64')).toString('utf8')
+          : ''
+        : row
+      const doc = JSON.parse(text) as { agent?: unknown; discovered?: { models?: unknown } }
+      return doc && typeof doc === 'object' ? doc : null
+    } catch {
+      return null
+    }
+  }
+
+  /** Модели, которые агент реально резолвит на этой машине — то, что можно писать в `model:`
+   *  карточки. Источник один — каталог Орки; отсюда же панель берёт модели дроп-дауна. */
+  async function modelCatalog(): Promise<CatalogModel[]> {
     const out = await bridge.run(
-      `sqlite3 ${shellQuote(`${homedir()}/Library/Application Support/orca/agent-model-catalog.db`)} "SELECT value FROM rows;"`,
+      `sqlite3 -readonly ${shellQuote(`${homedir()}/Library/Application Support/orca/agent-model-catalog.db`)} "SELECT value FROM rows;"`,
       10_000
     )
-    const models: Array<{ id: string; label: string; agent: string }> = []
+    const models: CatalogModel[] = []
     for (const chunk of out.split('\n')) {
-      try {
-        const doc = JSON.parse(chunk) as { agent?: string; discovered?: { models?: Array<{ id?: string; label?: string }> } }
-        for (const m of doc.discovered?.models ?? []) {
-          if (m.id) models.push({ id: m.id, label: m.label ?? m.id, agent: doc.agent ?? '' })
-        }
-      } catch {
-        // не-json строка — пропускаем
+      const doc = catalogDoc(chunk.trim())
+      if (!doc || typeof doc.agent !== 'string') continue
+      for (const m of asArray<Record<string, unknown>>(doc.discovered?.models)) {
+        if (typeof m.id === 'string') models.push({ id: m.id, label: typeof m.label === 'string' ? m.label : m.id, agent: doc.agent })
       }
     }
-    modelsCache = { at: Date.now(), models }
-    return { models }
+    return models
+  }
+
+  /** Агенты, которые Орка умеет запускать (`orca agent installed`: то, что принимает
+   *  `--agent`; выключенные в настройках Орки не попадают, свои команды — да).
+   *  Каталог моделей вместо них не годится: у нового агента строки в нём может ещё не быть.
+   *  Команды нет (старая Орка) или она отказала — пусто: панель дополняет агентами каталога. */
+  async function installedAgents(): Promise<InstalledAgent[]> {
+    try {
+      const result = await cli<{ agents?: unknown }>('orca agent installed --json', 10_000)
+      return asArray<Record<string, unknown>>(result.agents)
+        .filter((a) => typeof a.id === 'string' && a.id.trim() !== '')
+        .map((a) => {
+          const id = (a.id as string).trim()
+          return { id, name: typeof a.name === 'string' && a.name.trim() !== '' ? a.name.trim() : id, default: a.default === true }
+        })
+    } catch {
+      return []
+    }
+  }
+
+  // Кэш короткий: агент ставят при открытой панели — установка видна в Орке сразу,
+  // а в дроп-дауне должна появиться без перезапуска. Обе команды вместе стоят доли секунды.
+  const AGENTS_TTL_MS = 30_000
+  let agentsCache: { at: number; models: CatalogModel[]; agents: InstalledAgent[] } | null = null
+  orca.panels.handle('models.list', async () => {
+    everUsed = true
+    if (agentsCache && Date.now() - agentsCache.at < AGENTS_TTL_MS) return agentsCache
+    const [models, agents] = await Promise.all([modelCatalog(), installedAgents()])
+    agentsCache = { at: Date.now(), models, agents }
+    return agentsCache
   })
 
   /** The engine has no run-delete command; the records live in the runtime's sqlite db

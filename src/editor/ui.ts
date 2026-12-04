@@ -131,10 +131,20 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
   /** Модели из каталога Орки (что реально резолвит прокси) — подсказки выпадашек model. */
   let catalogModels: string[] = []
   const modelOptions = (): string[] => [...new Set([...catalogModels, ...specialists.map((sp) => sp.model).filter((m): m is string => Boolean(m))])]
+  /** Агенты, что принимает `--agent` (`orca agent installed`) — подсказки полей агента и fallback.
+   *  Списка имён в коде быть не должно: новый агент (antigravity) появлялся в Орке, а в полях — нет. */
+  let installedAgents: string[] = []
+  const agentOptions = (): string[] => {
+    const fromCards = specialists.map((sp) => sp.agent).filter((a): a is string => Boolean(a))
+    const all = [...new Set([...installedAgents, ...fromCards])]
+    // Ответа Орки нет (старая Орка, сбой) — прежний короткий набор, чтобы поле не опустело.
+    return all.length > 0 ? all : ['claude', 'codex', 'zcode']
+  }
   async function loadCatalogModels(): Promise<void> {
     try {
-      const answer = await request('models.list', undefined, 15000) as { models?: Array<{ id?: string }> }
+      const answer = await request('models.list', undefined, 15000) as { models?: Array<{ id?: string }>; agents?: Array<{ id?: string }> }
       catalogModels = (answer.models ?? []).map((m) => m.id ?? '').filter((x) => x !== '')
+      installedAgents = (answer.agents ?? []).map((a) => a.id ?? '').filter((x) => x !== '')
     } catch {
       catalogModels = []
     }
@@ -382,7 +392,10 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
     }
     const slugEl = input('slug (имя файла)', editing === 'new' ? '' : editing.slug)
     slugEl.disabled = editing !== 'new' // the slug names the file; renaming would orphan references
-    const agentEl = input('агент (claude, codex, zcode…)', editing === 'new' ? 'claude' : editing.agent)
+    // Агент — комбо с подсказками из Орки: список не зашит в плагин.
+    const agentWrap = comboField('агент — то, что принимает --agent (подсказки — агенты Орки)', editing === 'new' ? 'claude' : editing.agent, agentOptions, () => undefined)
+    const agentEl = agentWrap.querySelector('input') as HTMLInputElement
+    form.append(agentWrap)
     // Карточки координатора живут по соглашению имени — говорим об этом там, где имя вводят.
     const coordNote = document.createElement('div')
     coordNote.className = 'wfv-hint'
@@ -943,14 +956,14 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
         push()
       }))
       const childCard = child.specialist ? specialists.find((sp) => sp.slug === child.specialist) : undefined
-      inspector.append(comboField('Агент (если без воркера)', child.agent ?? '', () => ['claude', 'codex', 'zcode', 'opencode'], (v) => {
+      inspector.append(comboField('Агент (если без воркера)', child.agent ?? '', agentOptions, (v) => {
         child.agent = v.trim() === '' ? null : v.trim()
         if (child.agent) child.specialist = null
         push()
       }, childCard && !child.agent ? childCard.agent : ''))
       void loadCatalogModels()
       inspector.append(comboField('Модель (опц.) — каталог', child.model ?? '', modelOptions, (v) => { child.model = v.trim() === '' ? null : v.trim(); push() }, childCard && !child.model && childCard.model ? childCard.model : ''))
-      inspector.append(comboField('Fallback — агенты при провале', child.fallback.join(', '), () => ['claude', 'codex', 'zcode', 'kimi', 'gemini'], (v) => {
+      inspector.append(comboField('Fallback — агенты при провале', child.fallback.join(', '), agentOptions, (v) => {
         child.fallback = v.split(',').map((a) => a.trim()).filter(Boolean)
         push()
       }))
@@ -1031,7 +1044,7 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
     inspector.append(comboField('Модель (опц.) — каталог', step.model ?? '', modelOptions, (v) => { step.model = v.trim() === '' ? null : v.trim(); push() }, sc && !step.model && sc.model ? sc.model : ''))
     const stepSpecialistForEffort = specialists.find((sp) => sp.slug === step.specialist)
     inspector.append(comboField('Effort (только с моделью)', step.effort ?? '', () => effortsFor(step.agent ?? stepSpecialistForEffort?.agent), (v) => { step.effort = v.trim() === '' ? null : v.trim(); push() }, sc && !step.effort && sc.effort ? sc.effort : ''))
-    inspector.append(comboField('Fallback — агенты при провале (через запятую вводится вручную)', step.fallback.join(', '), () => ['claude', 'codex', 'zcode', 'kimi', 'gemini'], (v) => {
+    inspector.append(comboField('Fallback — агенты при провале (через запятую вводится вручную)', step.fallback.join(', '), agentOptions, (v) => {
       step.fallback = v.split(',').map((a) => a.trim()).filter(Boolean)
       push()
     }))

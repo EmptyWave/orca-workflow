@@ -5,6 +5,7 @@ import * as main from './worker'
 import { mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
+import * as zlib from 'node:zlib'
 import { spawnHooks } from './bridge'
 
 const TEMPLATE_YAML = `id: demo
@@ -56,7 +57,7 @@ const CARDS: Record<string, string> = {
   committer: 'agent: claude\nspec: COMMIT SPEC\n'
 }
 
-function makeHost(opts: { focus?: string; storage?: Record<string, unknown>; workerRead?: string; inbox?: string; workerList?: string; dispatchTimes?: string; tasks?: string; gates?: string; ready?: string; workspaces?: unknown[]; repoPath?: string; workers?: Record<string, string>; dropWorkers?: string[]; runId?: string | (() => string); runList?: string; coordinators?: string; closedTasks?: string; mailClosesGate?: boolean; sendAnswer?: string; settings?: Record<string, unknown>; library?: { bundled?: boolean; own?: string[] }; projectLacks?: string[] } = {}) {
+function makeHost(opts: { focus?: string; storage?: Record<string, unknown>; workerRead?: string; inbox?: string; workerList?: string; dispatchTimes?: string; tasks?: string; gates?: string; ready?: string; workspaces?: unknown[]; repoPath?: string; workers?: Record<string, string>; dropWorkers?: string[]; runId?: string | (() => string); runList?: string; coordinators?: string; closedTasks?: string; mailClosesGate?: boolean; sendAnswer?: string; settings?: Record<string, unknown>; library?: { bundled?: boolean; own?: string[] }; projectLacks?: string[]; catalogRows?: string; installedAgents?: string; launchAnswers?: string[]; terminals?: string } = {}) {
   let created = 0
   let mailSent = false // координатору уже отправили письмо из панели
   const createdWorktrees: string[] = [] // что «создала» команда worktree create в этой сцене
@@ -65,7 +66,13 @@ function makeHost(opts: { focus?: string; storage?: Record<string, unknown>; wor
     const dir = LS_DIR
     // Терминал-помощник для --from создаётся CLI-командой — тоже спавном.
     if (command.includes('orca agent launch')) {
-      return '{"ok":true,"result":{"terminal":{"handle":"t_coord_session"}}}'
+      // Ответ запуска — по одному на попытку (сцена launchAnswers); по умолчанию прежняя форма.
+      return opts.launchAnswers && opts.launchAnswers.length > 0 ? (opts.launchAnswers.shift() as string) : '{"ok":true,"result":{"terminal":{"handle":"t_coord_session"}}}'
+    }
+    if (command.includes('orca terminal list') && opts.terminals !== undefined) {
+      // Только когда сцена задаёт список: иначе команда падает дальше — терминал list есть
+      // и в составной команде определения проекта (__WFC__).
+      return opts.terminals
     }
     if (command.includes('FROM tasks t WHERE t.run_id')) {
       // Закрытые задачи рана: id | результат помечен «ПРОПУЩЕН» (0/1) | начало результата | был свой запуск | был запуск частей
@@ -80,7 +87,12 @@ function makeHost(opts: { focus?: string; storage?: Record<string, unknown>; wor
       return opts.inbox ?? '{"ok":true,"result":{"messages":[]}}'
     }
     if (command.includes('agent-model-catalog')) {
-      return '{"agent":"claude","discovered":{"models":[{"id":"glm-5.3","label":"Glm 5.3"},{"id":"glm-5.3[1m]","label":"Glm 5.3 (1M context)"}]}}\n{"agent":"codex","discovered":{"models":[{"id":"gpt-5","label":"GPT-5"}]}}'
+      // Строки каталога — по одной на линию: старые JSON, свежие сжаты (`z1:`, сцена catalogRows).
+      return opts.catalogRows ?? '{"agent":"claude","discovered":{"models":[{"id":"glm-5.3","label":"Glm 5.3"},{"id":"glm-5.3[1m]","label":"Glm 5.3 (1M context)"}]}}\n{"agent":"codex","discovered":{"models":[{"id":"gpt-5","label":"GPT-5"}]}}'
+    }
+    if (command.includes('orca agent installed')) {
+      // Нет сцены — как в старой Орке: команды нет, ответ пустой.
+      return opts.installedAgents ?? ''
     }
     if (command.includes('orca terminal create') && command.includes('workflow-view-runner')) {
       // Как настоящий CLI: селектор `path:` сравнивает адрес СТРОКОЙ, симлинки не разрешает —
@@ -314,7 +326,7 @@ const spawned = (): string[] => spawnedCommands
 
 async function withWorker(
   fn: (worker: Awaited<ReturnType<typeof mountWorker>>, host: MockHost, ensured: string[]) => Promise<void>,
-  opts: { focus?: string; storage?: Record<string, unknown>; workerRead?: string; inbox?: string; workerList?: string; dispatchTimes?: string; workspaces?: unknown[]; repoPath?: string; workers?: Record<string, string>; dropWorkers?: string[]; runId?: string | (() => string); runList?: string; coordinators?: string; closedTasks?: string; mailClosesGate?: boolean; sendAnswer?: string; settings?: Record<string, unknown>; library?: { bundled?: boolean; own?: string[] }; projectLacks?: string[] } = {}
+  opts: { focus?: string; storage?: Record<string, unknown>; workerRead?: string; inbox?: string; workerList?: string; dispatchTimes?: string; workspaces?: unknown[]; repoPath?: string; workers?: Record<string, string>; dropWorkers?: string[]; runId?: string | (() => string); runList?: string; coordinators?: string; closedTasks?: string; mailClosesGate?: boolean; sendAnswer?: string; settings?: Record<string, unknown>; library?: { bundled?: boolean; own?: string[] }; projectLacks?: string[]; catalogRows?: string; installedAgents?: string; launchAnswers?: string[]; terminals?: string } = {}
 ): Promise<void> {
   const host = makeHost(opts)
   const canned = currentCanned as (command: string) => string
@@ -348,6 +360,45 @@ async function withWorker(
     Object.assign(main.librarySeams, realSeams)
   }
 }
+
+/** Строка каталога в формате свежей Орки: `z1:` + zstd в base64 (так лежат записи с Orca ≥ 1.4.287). */
+const z1row = (doc: unknown): string => `z1:${zlib.zstdCompressSync(Buffer.from(JSON.stringify(doc), 'utf8')).toString('base64')}`
+const INSTALLED_AGENTS = JSON.stringify({ ok: true, result: { agents: [
+  { id: 'claude', name: 'Claude', default: true },
+  { id: 'antigravity', name: 'Antigravity', default: false }
+] } })
+
+test('models.list: сжатые строки каталога (z1:) читаются, агенты — из Орки', () =>
+  withWorker(async (worker) => {
+    const answer = await worker.request('models.list')
+    assert.deepEqual(answer.agents.map((a) => [a.id, a.name, a.default]), [
+      ['claude', 'Claude', true],
+      ['antigravity', 'Antigravity', false]
+    ], 'агенты — то, что принимает --agent, порядком Орки')
+    assert.deepEqual(answer.models.filter((m) => m.agent === 'antigravity').map((m) => [m.id, m.label]), [
+      ['gemini-4-neon', 'Gemini 4 Neon'],
+      ['claude-opus-5-5', 'claude-opus-5-5']
+    ], 'модели нового агента — из сжатой строки; без label отвечает id')
+    assert.deepEqual(answer.models.filter((m) => m.agent === 'claude').map((m) => m.id), ['opus'], 'обычные строки по-прежнему читаются')
+    const before = spawned().length
+    await worker.request('models.list')
+    assert.equal(spawned().length, before, 'в пределах TTL ответ берётся из кэша')
+  }, {
+    catalogRows: [
+      '{"agent":"claude","discovered":{"models":[{"id":"opus","label":"Opus"}]}}',
+      z1row({ agent: 'antigravity', discovered: { models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon' }, { id: 'claude-opus-5-5' }] } }),
+      'z1:bm90LXpkc3Q=', // не zstd
+      'мусор — не json'
+    ].join('\n'),
+    installedAgents: INSTALLED_AGENTS
+  }))
+
+test('models.list без команды Орки: агенты пустые — панель дополнит агентами каталога', () =>
+  withWorker(async (worker) => {
+    const answer = await worker.request('models.list')
+    assert.deepEqual(answer.agents, [], 'orca agent installed недоступна — не падаем')
+    assert.ok(answer.models.some((m) => m.agent === 'claude' && m.id === 'glm-5.3'), 'модели каталога на месте')
+  }))
 
 test('вердикт без строки VERDICT берётся из сабджекта done-сообщения', () =>
   withWorker(async (worker, host) => {
@@ -678,10 +729,65 @@ test('новый ран поднимает координатора-агента
     assert.ok(auto.coordinatorTerminal, 'терминал координатора записан')
   }))
 
+/** Ответ `orca agent launch` в форме Orca ≥ 1.4.287: хендл в outcome.handle. */
+const LAUNCH = (handle: string, extra: Record<string, unknown> = {}): string =>
+  JSON.stringify({ ok: true, result: { outcome: { kind: 'terminal', handle }, ...extra } })
+const TERMINALS = (rows: Array<Record<string, unknown>>): string => JSON.stringify({ ok: true, result: { terminals: rows } })
+const autoOf = (host: MockHost): { coordinatorTerminal?: string } => (host.data().storage['auto.run_2'] ?? {}) as { coordinatorTerminal?: string }
+
+test('запуск координатора: хендл из outcome.handle; доставленный промт — сверки терминала нет', () =>
+  raiseDemo(async ({ host }) => {
+    assert.equal(autoOf(host).coordinatorTerminal, 'term_ag', 'хендл записан (форма ответа Orca ≥ 1.4.287)')
+    assert.ok(!spawned().some((c) => c.includes('orca terminal list')), 'доставку подтвердил ответ запуска — терминал не разглядываем')
+    assert.ok(!spawned().some((c) => c.includes('orca terminal close')), 'ничего не закрывали')
+  }, { launchAnswers: [LAUNCH('term_ag', { prompt: { delivery: 'submit', outcome: 'handed-to-terminal' } })] }))
+
+test('запуск координатора: агент, не переименовывающий вкладку (antigravity), остаётся жить', () =>
+  raiseDemo(async ({ host }) => {
+    assert.equal(autoOf(host).coordinatorTerminal, 'term_ag')
+    assert.equal(spawned().filter((c) => c.includes('orca agent launch')).length, 1, 'без перезапуска')
+    assert.ok(!spawned().some((c) => c.includes('orca terminal close')), 'живую сессию не закрыли: Орка привязала терминал к агенту (agentIdentity)')
+  }, {
+    launchAnswers: [LAUNCH('term_ag')],
+    terminals: TERMINALS([{ handle: 'term_ag', title: 'Terminal 2', agentIdentity: 'antigravity' }])
+  }))
+
+test('запуск координатора: старая Орка без agentIdentity — заголовок с именем агента проходит', () =>
+  raiseDemo(async ({ host }) => {
+    assert.equal(autoOf(host).coordinatorTerminal, 't_old')
+    assert.ok(!spawned().some((c) => c.includes('orca terminal close')), 'не закрывали')
+  }, {
+    launchAnswers: ['{"ok":true,"result":{"terminal":{"handle":"t_old"}}}'],
+    terminals: TERMINALS([{ handle: 't_old', title: 'Claude Code' }])
+  }))
+
+test('запуск координатора: промт упал в голый шелл — закрыть, повторить, записать второй терминал', () =>
+  raiseDemo(async ({ host }) => {
+    assert.equal(autoOf(host).coordinatorTerminal, 'term_ok')
+    assert.equal(spawned().filter((c) => c.includes('orca agent launch')).length, 2, 'две попытки')
+    assert.equal(spawned().filter((c) => c.includes('orca terminal close --terminal term_shell')).length, 1, 'пустой шелл закрыт один раз')
+  }, {
+    launchAnswers: [LAUNCH('term_shell'), LAUNCH('term_ok', { prompt: { outcome: 'handed-to-terminal' } })],
+    terminals: TERMINALS([{ handle: 'term_shell', title: 'Terminal 3' }])
+  }))
+
+test('запуск координатора: два голых шелла подряд — ран готов, совет называет агента карточки', () =>
+  raiseDemo(async ({ job }) => {
+    // Ран и задачи уже созданы — джоба завершается, а в ошибке сказано, как поднять водителя вручную.
+    assert.equal(job.status, 'done')
+    assert.ok(String(job.error).includes('координатор не поднялся: агент координатора не поднялся через CLI (2 попытки)'), job.error)
+    assert.ok(String(job.error).includes('открой antigravity в ворктри рана'), 'совет — про агента карточки, не про claude')
+    assert.ok(spawned().every((c) => !c.includes('orca agent launch') || c.includes("--agent 'antigravity'")), 'запускали того же агента')
+  }, {
+    workers: { 'coordinator-demo': 'agent: antigravity\nprompt: |\n  FLOW-RULE\n' },
+    launchAnswers: [LAUNCH('term_shell'), LAUNCH('term_shell')],
+    terminals: TERMINALS([{ handle: 'term_shell', title: '' }])
+  }))
+
 /** Поднимает демо-ран из библиотеки на заданных карточках (поверх базовых), ждёт окончания job. */
 function raiseDemo(
   fn: (r: { job: any; worker: Awaited<ReturnType<typeof mountWorker>>; host: MockHost }) => Promise<void>,
-  scene: { workers?: Record<string, string>; dropWorkers?: string[]; worktreeName?: string } = {}
+  scene: { workers?: Record<string, string>; dropWorkers?: string[]; worktreeName?: string; launchAnswers?: string[]; terminals?: string } = {}
 ): Promise<void> {
   return withWorker(async (worker, host) => {
     const { jobId } = await worker.request('template.instantiate', {

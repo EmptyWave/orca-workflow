@@ -289,6 +289,14 @@ declare module 'orca' {
     }
     /** Delete a specialist file; refuses while any project template still references it. */
     'workers.delete': { input: { projectPath: string; slug: string }; output: { ok: true } }
+    /** Модели из каталога Орки (по агентам) и агенты, которые Орка умеет запускать —
+     *  `orca agent installed`: их и принимают карточки и форма подъёма рана. */
+    'models.list': {
+      output: {
+        models: Array<{ id: string; label: string; agent: string }>
+        agents: Array<{ id: string; name: string; default: boolean }>
+      }
+    }
     /** A worker's report for one step (bounded transcript tail). */
     'task.report': { input: { dispatchId?: string; runId?: string; taskId?: string }; output: { report: string } }
     /** Wake the auto-pilot of a stopped run (clears the stop reason). */

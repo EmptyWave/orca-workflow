@@ -109,6 +109,26 @@ components-панелей, не HTML. Анализ картинки модель
 - `--json` у CLI-команд с mutациями печатает requestId — полезно в ошибках.
 - Плагинный storage общий у воркера и панелей (это наш кэш снимка и html.* состояние).
 
+## Агенты (проверено на Orca 1.4.287)
+
+- `orca agent installed --json` — агенты, которые Орка умеет запускать (id для `--agent`),
+  ~0.2 с. Команды `orca agents list` нет; `orca agent list` — работающие сессии.
+- Каталог моделей `agent-model-catalog.db`: `rows(key, seq, value)`, ключ — `<агент>
+  <fingerprint>`. Свежие `value` — `z1:` + base64(zstd), magic `28 b5 2f fd`; старые — JSON.
+  В Node это `zlib.zstdDecompressSync` / `zstdCompressSync` (функции `zstdDeflate*` нет).
+  Тесты Орка гоняет машинным Node (22.15), воркер — своим (24.22): zstd есть в обоих.
+- `orca agent launch --json`: хендл — `result.outcome.handle` (раньше `terminal.handle`);
+  `result.prompt.outcome` = `journaled` (чат) | `handed-to-terminal` (терминал) — промт
+  доставлен (так в руководстве Орки по handoff).
+- `orca terminal list`: `agentIdentity` — id агента терминала (есть и при своём заголовке
+  вкладки). Заголовок ненадёжен: Claude Code называет вкладку собой, antigravity оставляет
+  «Terminal N». У терминального агента без сессии `orcaSessionId: null`, но письмо
+  `send --to run:<id>` его будит (проверено на antigravity).
+- `orca terminal read --terminal <h> --screen --json` → `result.terminal.tail` (экран);
+  `orca agent read` нужен только с id сессии.
+- `orca worktree create` из каталога, которому соответствует несколько воркспейсов, требует
+  `--no-parent` (`LINEAGE_PARENT_AMBIGUOUS`).
+
 ## Тестирование (orca/testing)
 
 - `mockHost({storage, results})`: results — значение или функция; `host.callsOf`, refusals.

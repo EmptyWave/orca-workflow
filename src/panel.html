@@ -262,7 +262,7 @@
         workspaces: undefined,     // воркспейсы Орки — блокировка поля «ветка» и подсказка «существует: ран поднимется в нём»
         workspacesAt: 0,           // когда список прочитан (свежесть — WORKSPACES_TTL_MS)
         objective: '', baseBranch: '', worktreeName: '', branch: '', context: '', ctxSessions: undefined, ctxPicked: [], ctxCustom: false, ctxFilter: '',
-        agent: 'claude', model: '', effort: '', worktree: '', raiseModel: '', models: undefined, modelOpen: false, agentOpen: false,
+        agent: 'claude', model: '', effort: '', worktree: '', raiseModel: '', models: undefined, agents: null, modelsAt: 0, modelOpen: false, agentOpen: false,
         startFor: null,           // task id with the start form open
         openStep: {},            // task ids expanded: gate, report, retry live inside the step (несколько одновременно)
         reports: {},              // taskId -> worker report text (fetched on demand)
@@ -782,7 +782,7 @@
             reload: () => location.reload(),
             'go-templates': () => { S.tab = 'templates'; S.templates = null; render(); void loadTemplates() },
             'ctx-open': () => { S.ctxOpen = !S.ctxOpen; S.ctxFilter = ''; render() },
-            'model-open': () => { S.modelOpen = !S.modelOpen; render() },
+            'model-open': () => { S.modelOpen = !S.modelOpen; render(); if (S.modelOpen && modelsStale()) void loadModels().then(() => render()) },
             'tpl-del': async () => {
               const key = `tpl:${arg}`
               if (S.armedDel !== key) { armDelete(key); return }
@@ -795,7 +795,7 @@
                 void loadTemplates()
               } catch (e) { setNotice(esc(e.message || e)) } finally { S.busy = null; render() }
             },
-            'agent-open': () => { S.agentOpen = !S.agentOpen; render() },
+            'agent-open': () => { S.agentOpen = !S.agentOpen; render(); if (S.agentOpen && modelsStale()) void loadModels().then(() => render()) },
             'agent-pick': () => { S.agent = arg; void remember('agent', arg); render() },
             'model-pick': () => { S.raiseModel = arg; void remember('raiseModel', arg); render() },
             'ctx-toggle': () => {
@@ -842,7 +842,7 @@
             // Ран этого воркспейса — показать: из переключателя в заголовке или из Run history.
             'run-switch': () => void activateRun(arg),
             'hist-show': () => void activateRun(arg),
-            'refresh-tpl': () => { S.templates = null; render(); void loadTemplates() },
+            'refresh-tpl': () => { S.templates = null; render(); void loadTemplates(); if (modelsStale()) void loadModels().then(() => render()) },
             'resolve-approve': () => void resolveGate(S.snap.gates.find((g) => g.id === arg), 'approve'),
             'resolve-custom': () => void resolveGate(S.snap.gates.find((g) => g.id === arg), b.dataset.option),
             'toggle-gate': () => { S.openGate = S.openGate === arg ? null : arg; render() },
@@ -1337,18 +1337,39 @@
         const joined = donors.join('\n')
         return joined === '' ? null : joined
       }
+      /** Агенты для выбора. Первый источник — Орка (`orca agent installed`: то, что принимает
+       *  `--agent`, её порядком, default первым): у нового агента строки в каталоге моделей может
+       *  ещё не быть. Запас — агенты из каталога моделей; текущий всегда в списке. Нет ни того,
+       *  ни другого — прежний короткий список. */
       function agentList() {
-        const set = new Set((S.models || []).map((m) => (m.agent || '').trim()).filter(Boolean))
-        if (set.size === 0) return ['claude', 'codex', 'zcode']
-        if (S.agent) set.add(S.agent)
-        return [...set].sort()
+        const installed = (S.agents || []).map((a) => (a.id || '').trim()).filter(Boolean)
+        const catalog = [...new Set((S.models || []).map((m) => (m.agent || '').trim()).filter(Boolean))].sort()
+        if (installed.length === 0 && catalog.length === 0) return [...new Set(['claude', 'codex', 'zcode', S.agent].filter(Boolean))]
+        return [...new Set([...installed, ...catalog, ...(S.agent ? [S.agent] : [])])]
+      }
+      /** Человеческое имя агента из Орки («Antigravity»), если оно не совпадает с id. */
+      function agentName(id) {
+        const hit = (S.agents || []).find((a) => a.id === id)
+        return hit && hit.name && hit.name.toLowerCase() !== id.toLowerCase() ? hit.name : ''
       }
       function agentModels() {
         return (S.models || []).filter((m) => (m.agent || '').toLowerCase().startsWith((S.agent || '').toLowerCase().split(/[ \/]/)[0]))
       }
+      const MODELS_TTL_MS = 30000 // столько живёт ответ models.list в панели; дальше открываем свежий
       async function loadModels() {
-        try { S.models = (await req('models.list', undefined, 30000)).models || [] } catch { S.models = [] }
+        // Не удалось перечитать — держим прежний список: временный сбой не должен очищать выбор.
+        try {
+          const answer = await req('models.list', undefined, 30000)
+          S.models = answer.models || []
+          S.agents = answer.agents || []
+        } catch {
+          if (S.models === undefined || S.models === null) S.models = []
+          if (S.agents === null) S.agents = []
+        }
+        S.modelsAt = Date.now()
       }
+      /** Агенты и модели устарели (агент могли поставить при открытой панели) — перечитать. */
+      function modelsStale() { return Date.now() - (S.modelsAt || 0) > MODELS_TTL_MS }
       async function loadCtxSessions() {
         try {
           const r = await req('context.sessions', { projectPath: S.project ? S.project.path : null }, 30000)
@@ -1469,7 +1490,7 @@ ${S.ctxCustom
             <div class="f ctxfield" title="Агент по умолчанию для шагов без явного agent в карточке">
               <div class="ctxtrigger" data-act="agent-open">агент по умолчанию — ${esc(S.agent || 'claude')} ${S.agentOpen ? '▾' : '▸'}</div>
 ${S.agentOpen ? `              <div class="ctxlist">
-                ${agentList().map((a) => `<div class="ctxrow${S.agent === a ? ' on' : ''}" data-act="agent-pick:${esc(a)}"><span class="cb">${S.agent === a ? '●' : '○'}</span> ${esc(a)}</div>`).join('')}
+                ${agentList().map((a) => `<div class="ctxrow${S.agent === a ? ' on' : ''}" data-act="agent-pick:${esc(a)}" title="${esc(agentName(a))}"><span class="cb">${S.agent === a ? '●' : '○'}</span> ${esc(a)}${agentName(a) ? ` <span class="muted">· ${esc(agentName(a))}</span>` : ''}</div>`).join('')}
               </div>` : ''}
             </div>
             <div class="f ctxfield" title="Модель переопределяет карточную только для шагов без явной model в карточке/шаблоне">
