@@ -52,6 +52,8 @@ const STYLE = `
 .wfv-spmgr .sp-search{width:100%;box-sizing:border-box;margin:0 0 4px;padding:4px 6px;border:1px solid var(--orca-input);border-radius:var(--orca-radius);background:var(--orca-background);color:var(--orca-foreground);font:12px inherit}
 .wfv-spmgr .sp-row .tag{flex:none;border:1px solid var(--orca-border);border-radius:999px;padding:0 7px;white-space:nowrap;font-size:10.5px;color:var(--orca-muted-foreground)}
 .wfv-spmgr .sp-row .tag.accent{border-color:var(--orca-accent);color:var(--orca-accent)}
+.wfv-spmgr .sp-section-title{display:flex;align-items:center;gap:5px;margin:10px 0 4px;font-weight:600;font-size:11px;color:var(--orca-foreground);cursor:help}
+.wfv-spmgr .sp-section-title .info{font-weight:400;font-size:11px;color:var(--orca-muted-foreground)}
 .wfv-spmgr button{font:11.5px inherit;padding:2px 8px;border:1px solid var(--orca-border);border-radius:var(--orca-radius);background:var(--orca-background);color:var(--orca-foreground);cursor:pointer}
 .wfv-spmgr button.icon{padding:3px 5px;line-height:0;display:inline-flex;align-items:center;justify-content:center;color:var(--orca-muted-foreground)}
 .wfv-spmgr button.icon:hover{color:var(--orca-foreground)}
@@ -389,21 +391,22 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
     )
 
     // Секции — контейнеры: поиск скрывает секцию целиком, когда в ней не осталось видимых карточек.
+    // Пояснение секции — подсказка при наведении на заголовок (значок ⓘ), а не постоянная строка:
+    // три строки текста над каждым списком оттесняли сами карточки.
     const section = (title: string, hint?: string): HTMLElement => {
       const box = document.createElement('div')
       box.className = 'sp-section'
       const h = document.createElement('div')
-      h.className = 'wfv-hint'
-      h.style.cssText = 'margin:10px 0 4px;font-weight:600;color:var(--orca-foreground)'
+      h.className = 'sp-section-title'
       h.textContent = title
-      box.append(h)
       if (hint) {
-        const n = document.createElement('div')
-        n.className = 'wfv-hint'
-        n.style.lineHeight = '1.5'
-        n.textContent = hint
-        box.append(n)
+        h.title = hint
+        const mark = document.createElement('span')
+        mark.className = 'info'
+        mark.textContent = 'ⓘ'
+        h.append(mark)
       }
+      box.append(h)
       panel.append(box)
       return box
     }
