@@ -272,7 +272,10 @@ export default function activate(orca: OrcaWorkerApi): void {
         const parts = line.split('|')
         if (parts.length < 5) continue
         const [id, handle, sessionId, gen, consumer] = parts.map((x) => x.trim())
-        if (handle !== '') runHandle.set(id, handle)
+        // Терминал-помощник моста не координатор: движок записывает его после прямого действия
+        // панели над раном без координатора (run-use от помощника). Считать его координатором —
+        // значит показывать «у рана есть координатор» и слать решения гейтов в спящий sleep.
+        if (handle !== '' && handle !== bridge.bridgeHandle) runHandle.set(id, handle)
         if (sessionId !== '') runSession.set(id, sessionId)
         runSessionLive.set(id, sessionId !== '' && gen !== '' && gen === consumer)
       }
@@ -1039,6 +1042,18 @@ export default function activate(orca: OrcaWorkerApi): void {
   function briefRelPath(runId: string): string {
     return `.orca/coordinator-brief.${runId}.md`
   }
+
+  /** Промт запуска координатора — короткий указатель на файл брифа, не сам бриф. Орка несёт в
+   *  команде запуска лишь промт до ~512 байт (в zsh — до 8 КБ, строками не длиннее 512); больший
+   *  она вставляет в терминал, дождавшись сигнала готовности TUI. Для antigravity эта вставка
+   *  дважды за день попала в агента, ещё не загрузившего модели: «failed to construct executor:
+   *  plan model not specified». Промт-аргумент агент обрабатывает сам, когда готов. Бриф лежит
+   *  в ворктри рана и остаётся источником всех правил. Одной строкой, без кавычек — для команды. */
+  function launchPrompt(runId: string): string {
+    return `Ты координатор рана ${runId}: прочитай ${briefRelPath(runId)} — цель, флоу и правила там; веди ран по нему.`
+  }
+  /** Признак в терминале агента: промт принят, но агент не смог начать (модели не загрузились). */
+  const EXECUTOR_FAILED = 'failed to construct executor'
 
   /** Карточка координатора для шаблона: `coordinator-<id шаблона>`, нет — общий `coordinator`. */
   function coordinatorFor(templateId: string, specialists: WfSpecialist[]): WfSpecialist | undefined {
@@ -1930,13 +1945,20 @@ export default function activate(orca: OrcaWorkerApi): void {
                 (w) => w.displayName === input.worktreeName || (w.path ?? '').endsWith(`/${input.worktreeName}`)
               )?.path ?? null
           }
-          if (runWorktreePath) {
+        } catch {
+          // списка воркспейсов нет — путь остаётся прежним; ниже скажем, если ворктри не найден
+        }
+        if (runWorktreePath) {
+          try {
             await bridge.run(
               `mkdir -p ${shellPath(`${runWorktreePath}/.orca`)} && echo ${shellQuote(toBase64(brief))} | base64 -d > ${shellPath(`${runWorktreePath}/${briefRelPath(run.runId)}`)}`
             )
+          } catch (error) {
+            // Бриф — источник правил координатора (промт запуска лишь указывает на файл): без него
+            // ран не поведёшь — сворачиваем, пока нет ни водителя, ни воркеров.
+            await purgeRun(run.runId).catch(() => undefined)
+            throw new BridgeError(`бриф координатора не записан в ворктри рана: ${causeOf(error)}`, 'cli_error')
           }
-        } catch {
-          // файл брифа — удобство, ран живёт и без него
         }
         // Координатору нужен существующий ворктри: без него `agent launch` просто не найдёт
         // воркспейс, и ран останется с задачами, но без водителя. Не молчим.
@@ -1951,6 +1973,27 @@ export default function activate(orca: OrcaWorkerApi): void {
           // still-booting agent CLI means the brief lands in a bare shell and is lost. The
           // CLI `orca agent launch` waits for the agent properly, so the coordinator starts
           // through it, in the run's own worktree; one verification + retry as a belt.
+          /** Агент в терминале принял промт, но не смог начать (модели не загрузились) — сессия
+           *  жива, а ран стоит: молчать об этом нельзя. Читаем экран терминала агента после
+           *  его загрузки; чат-сессии (хендл не терминал) так не проверить — их ведёт Орка. */
+          const assertCoordinatorStarted = async (handle: string, runId: string): Promise<void> => {
+            if (!handle.startsWith('term_')) return
+            await sleep(coordLaunch.bootWaitMs)
+            try {
+              const screen = await bridge.json<{ result?: { terminal?: { tail?: unknown[] } } }>(
+                `orca terminal read --terminal ${shellQuote(handle)} --limit 200 --json`,
+                10_000
+              )
+              const tail = asArray<unknown>(screen.result?.terminal?.tail).map((l) => String(l))
+              if (!tail.some((l) => l.includes(EXECUTOR_FAILED))) return
+            } catch {
+              return // экран не читается — не выдумываем
+            }
+            throw new BridgeError(
+              `агент принял промт, но не смог начать («${EXECUTOR_FAILED}») — не загрузились модели. Открой терминал координатора и отправь ему ещё раз: ${launchPrompt(runId)}`,
+              'cli_error'
+            )
+          }
           const launchVerified = async (): Promise<string> => {
             const selector = runWorktreePath ? `path:${runWorktreePath}` : `name:${input.worktreeName}`
             // Агент, модель и effort — решено выше (`launch`): форма сильнее карточки,
@@ -1958,7 +2001,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             for (let attempt = 0; attempt < 2; attempt++) {
               // Отказ команды (неизвестный агент, нет воркспейса) летит дальше — как и раньше.
               const out = await bridge.run(
-                `orca agent launch --agent ${shellQuote(launch.agent)} --worktree ${shellQuote(selector)} --prompt ${shellQuote(brief)}${
+                `orca agent launch --agent ${shellQuote(launch.agent)} --worktree ${shellQuote(selector)} --prompt ${shellQuote(launchPrompt(run.runId))}${
                   launch.model ? ` --model ${shellQuote(launch.model)}` : ''
                 }${launch.model && launch.effort ? ` --effort ${shellQuote(launch.effort)}` : ''} --focus --json`,
                 60_000
@@ -1976,7 +2019,10 @@ export default function activate(orca: OrcaWorkerApi): void {
               // `handed-to-terminal` (терминал) — «промт доставлен» по её же руководству.
               // Прежняя проверка сверяла заголовок вкладки со списком имён агентов: antigravity
               // вкладку не переименовывает («Terminal 2») — живую сессию закрыли бы и запускали заново.
-              if (result?.prompt?.outcome && PROMPT_DELIVERED.has(result.prompt.outcome)) return handle
+              if (result?.prompt?.outcome && PROMPT_DELIVERED.has(result.prompt.outcome)) {
+                await assertCoordinatorStarted(handle, run.runId)
+                return handle
+              }
               await sleep(coordLaunch.bootWaitMs)
               // Без подтверждения из ответа смотрим терминал: Орка привязывает его к агенту
               // (agentIdentity). Не привязан и выглядит голым шеллом — промт упал мимо агента,
@@ -1984,7 +2030,10 @@ export default function activate(orca: OrcaWorkerApi): void {
               try {
                 const listing = await bridge.json<{ result?: { terminals?: Array<{ handle?: string; title?: string; agentIdentity?: string }> } }>('orca terminal list --json')
                 const term = (listing.result?.terminals ?? []).find((t) => t.handle === handle)
-                if (!term || term.agentIdentity || !BARE_SHELL_TITLE.test((term.title ?? '').trim())) return handle
+                if (!term || term.agentIdentity || !BARE_SHELL_TITLE.test((term.title ?? '').trim())) {
+                  await assertCoordinatorStarted(handle, run.runId)
+                  return handle
+                }
                 await bridge.run(`orca terminal close --terminal ${handle} || true`)
               } catch {
                 return handle

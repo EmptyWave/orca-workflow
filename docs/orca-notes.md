@@ -135,8 +135,17 @@ components-панелей, не HTML. Анализ картинки модель
   `description`, `chatEfforts`.
 - Отказ CLI с `--json` печатается на **stdout** (конверт `{ok:false,error:{code,message}}`),
   stderr пуст; в `error.message` execFile — вся команда (`bash -c …`, с брифом).
-- antigravity в терминале пишет «You are currently not signed in» → агент падает по работе
-  («failed to construct executor: plan model not specified»), хотя запуск Орку удалось.
+- **Промт запуска.** Орка несёт его в команде (`--prompt-interactive '<текст>'` у antigravity)
+  только если вся команда ≤ 512 байт без управляющих символов (в zsh — строками до 512 и всего
+  до 8 КБ; `_X`/`mX`/`hX` в `main/chunks/node-daemon-startup-*.js`); больший промт вставляет в
+  TUI после `draftPasteReadySignal` (`shared/agent-launch/catalog/tui-agent-config.js`).
+  Вставка брифа в 9–10 КБ у antigravity дважды за день попала в агента до загрузки моделей:
+  «failed to construct executor: plan model not specified». Настроить гонку вручную не вышло
+  (6 попыток прошли), поэтому координатор запускается с промтом-указателем на файл брифа.
+- Надпись antigravity «You are currently not signed in» — **временная**: следом «Signing in...»,
+  аккаунт, и агент работает. Это не отказ входа.
+- Вставка в терминал до готовности TUI (send на +1 с после launch) теряет текст: он попадает в
+  scrollback до старта приложения и агент его не получает.
 - `orca terminal read --terminal <h> --screen --json` → `result.terminal.tail` (экран);
   `orca agent read` нужен только с id сессии.
 - `orca worktree create` из каталога, которому соответствует несколько воркспейсов, требует

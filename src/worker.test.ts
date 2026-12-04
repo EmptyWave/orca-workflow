@@ -60,7 +60,7 @@ const CARDS: Record<string, string> = {
 /** Ответ команды мока: строка — stdout; объект с __throw — отказ (как у execFile: stdout, stderr, код выхода). */
 type Canned = string | { __throw: true; stdout: string; stderr: string }
 
-function makeHost(opts: { focus?: string; storage?: Record<string, unknown>; workerRead?: string; inbox?: string; workerList?: string; dispatchTimes?: string; tasks?: string; gates?: string; ready?: string; workspaces?: unknown[]; repoPath?: string; workers?: Record<string, string>; dropWorkers?: string[]; runId?: string | (() => string); runList?: string; coordinators?: string; closedTasks?: string; mailClosesGate?: boolean; sendAnswer?: string; settings?: Record<string, unknown>; library?: { bundled?: boolean; own?: string[] }; projectLacks?: string[]; catalogRows?: string; installedAgents?: string; launchAnswers?: string[]; terminals?: string; launchRefusal?: string } = {}) {
+function makeHost(opts: { focus?: string; storage?: Record<string, unknown>; workerRead?: string; inbox?: string; workerList?: string; dispatchTimes?: string; tasks?: string; gates?: string; ready?: string; workspaces?: unknown[]; repoPath?: string; workers?: Record<string, string>; dropWorkers?: string[]; runId?: string | (() => string); runList?: string; coordinators?: string | (() => string); closedTasks?: string; mailClosesGate?: boolean; sendAnswer?: string; settings?: Record<string, unknown>; library?: { bundled?: boolean; own?: string[] }; projectLacks?: string[]; catalogRows?: string; installedAgents?: string; launchAnswers?: string[]; terminals?: string; launchRefusal?: string; screens?: string } = {}) {
   let created = 0
   let mailSent = false // координатору уже отправили письмо из панели
   const createdWorktrees: string[] = [] // что «создала» команда worktree create в этой сцене
@@ -76,6 +76,10 @@ function makeHost(opts: { focus?: string; storage?: Record<string, unknown>; wor
       }
       // Ответ запуска — по одному на попытку (сцена launchAnswers); по умолчанию прежняя форма.
       return opts.launchAnswers && opts.launchAnswers.length > 0 ? (opts.launchAnswers.shift() as string) : '{"ok":true,"result":{"terminal":{"handle":"t_coord_session"}}}'
+    }
+    if (command.includes('orca terminal read') && opts.screens !== undefined) {
+      // Экран терминала (сцена screens) — его читает проверка «агент смог начать».
+      return opts.screens
     }
     if (command.includes('orca terminal list') && opts.terminals !== undefined) {
       // Только когда сцена задаёт список: иначе команда падает дальше — терминал list есть
@@ -176,7 +180,7 @@ function makeHost(opts: { focus?: string; storage?: Record<string, unknown>; wor
     }
     if (command.includes('coordinator_orca_session_id') && command.includes('FROM runs;')) {
       // id | handle терминала | orca-сессия | generation сессии | consumer_generation
-      return opts.coordinators ?? ''
+      return typeof opts.coordinators === 'function' ? opts.coordinators() : opts.coordinators ?? ''
     }
     if (command.includes('FROM runs;')) {
       // listRuns тянет created_at ранов одним запросом — новейший ран ворктри побеждает
@@ -334,7 +338,7 @@ const spawned = (): string[] => spawnedCommands
 
 async function withWorker(
   fn: (worker: Awaited<ReturnType<typeof mountWorker>>, host: MockHost, ensured: string[]) => Promise<void>,
-  opts: { focus?: string; storage?: Record<string, unknown>; workerRead?: string; inbox?: string; workerList?: string; dispatchTimes?: string; workspaces?: unknown[]; repoPath?: string; workers?: Record<string, string>; dropWorkers?: string[]; runId?: string | (() => string); runList?: string; coordinators?: string; closedTasks?: string; mailClosesGate?: boolean; sendAnswer?: string; settings?: Record<string, unknown>; library?: { bundled?: boolean; own?: string[] }; projectLacks?: string[]; catalogRows?: string; installedAgents?: string; launchAnswers?: string[]; terminals?: string; launchRefusal?: string } = {}
+  opts: { focus?: string; storage?: Record<string, unknown>; workerRead?: string; inbox?: string; workerList?: string; dispatchTimes?: string; workspaces?: unknown[]; repoPath?: string; workers?: Record<string, string>; dropWorkers?: string[]; runId?: string | (() => string); runList?: string; coordinators?: string | (() => string); closedTasks?: string; mailClosesGate?: boolean; sendAnswer?: string; settings?: Record<string, unknown>; library?: { bundled?: boolean; own?: string[] }; projectLacks?: string[]; catalogRows?: string; installedAgents?: string; launchAnswers?: string[]; terminals?: string; launchRefusal?: string; screens?: string } = {}
 ): Promise<void> {
   const host = makeHost(opts)
   const canned = currentCanned as (command: string) => Canned
@@ -741,8 +745,15 @@ test('новый ран поднимает координатора-агента
     assert.equal(job!.status, 'done', job!.error ?? '')
     const launches = spawned().filter((c) => c.includes('orca agent launch'))
     assert.equal(launches.length, 1, 'сессия координатора запущена через CLI agent launch')
-    assert.ok(launches[0].includes('run-use'), 'бриф велит привязаться к рану')
-    assert.ok(launches[0].includes('%D0%A4%D0%BB%D0%BE%D1%83') || launches[0].includes('Флоу'), 'в брифе есть флоу')
+    // Промт запуска — короткий указатель на файл брифа: Орка несёт его в команде запуска и не
+    // вставляет в терминал (вставка большого брифа попадала в агента до загрузки моделей).
+    const promptOf = (command: string): string => (command.match(/--prompt '([^']*)'/) || [])[1] ?? ''
+    assert.ok(promptOf(launches[0]).includes('coordinator-brief.run_2.md'), 'промт запуска указывает на файл брифа: ' + promptOf(launches[0]))
+    assert.ok(new TextEncoder().encode(promptOf(launches[0])).length < 300, 'промт запуска короткий — влезает в команду')
+    assert.ok(!/['\n]/.test(promptOf(launches[0])), 'без кавычек и переводов строк — годится аргументом команды')
+    const brief = briefOf(briefWrites('run_2')[0] ?? '')
+    assert.ok(brief.includes('run-use'), 'бриф велит привязаться к рану')
+    assert.ok(brief.includes('Флоу'), 'в брифе есть флоу')
     const auto = (host.data().storage['auto.run_2'] ?? {}) as { driver?: string; coordinatorTerminal?: string }
     assert.equal(auto.driver, 'coordinator')
     assert.ok(auto.coordinatorTerminal, 'терминал координатора записан')
@@ -806,7 +817,7 @@ test('запуск координатора: два голых шелла под
 /** Поднимает демо-ран из библиотеки на заданных карточках (поверх базовых), ждёт окончания job. */
 function raiseDemo(
   fn: (r: { job: any; worker: Awaited<ReturnType<typeof mountWorker>>; host: MockHost }) => Promise<void>,
-  scene: { workers?: Record<string, string>; dropWorkers?: string[]; worktreeName?: string; launchAnswers?: string[]; terminals?: string; agent?: string; raiseModel?: string; raiseEffort?: string; settings?: Record<string, unknown>; catalogRows?: string; installedAgents?: string; launchRefusal?: string } = {}
+  scene: { workers?: Record<string, string>; dropWorkers?: string[]; worktreeName?: string; launchAnswers?: string[]; terminals?: string; agent?: string; raiseModel?: string; raiseEffort?: string; settings?: Record<string, unknown>; catalogRows?: string; installedAgents?: string; launchRefusal?: string; screens?: string } = {}
 ): Promise<void> {
   return withWorker(async (worker, host) => {
     // agent '' — форма не тронута: координатор по карточке (так шлёт панель с вариантом «по карточке»).
@@ -922,6 +933,60 @@ test('Орка отказала в запуске — ран сворачива�
     assert.equal(runs.runs.some((r) => r.runId === 'run_2'), false, 'рана нет в списке')
   }, { launchRefusal: 'Agent kimi model x does not support effort xhigh.', agent: 'claude' }))
 
+test('бриф не записался в ворктри — ран сворачивается: без файла координатору нечего читать', () =>
+  withWorker(async (worker, host) => {
+    const fail = true // запись брифа падает (файловая система только для чтения)
+    const pick = spawnHooks.exec as unknown as (command: string, timeout: number) => Promise<string>
+    spawnHooks.exec = async (command, timeout) => {
+      if (fail && command.includes('coordinator-brief.') && command.includes('base64 -d >')) throw new Error('read-only file system')
+      return pick(command, timeout)
+    }
+    const { jobId } = await worker.request('template.instantiate', {
+      source: 'library', projectPath: null, templateId: 'demo',
+      objective: 'цель', baseBranch: null, worktreeName: 'demo-wt', agent: ''
+    })
+    let job: any = null
+    for (let i = 0; i < 60; i++) {
+      await new Promise((r) => setTimeout(r, 50))
+      job = (await worker.request('job.get', { jobId })).job
+      if (job && job.status !== 'running') break
+    }
+    assert.equal(job.status, 'failed')
+    assert.ok(String(job.error).includes('бриф координатора не записан в ворктри рана'), job.error)
+    assert.ok(!spawned().some((c) => c.includes('orca agent launch')), 'координатора не запускали')
+    assert.ok(spawned().some((c) => c.includes("DELETE FROM runs WHERE id = 'run_2';")), 'ран свёрнут')
+    assert.equal(host.data().storage['auto.run_2'], undefined, 'мета плагина чиста')
+  }))
+
+test('агент в терминале принял промт, но не смог начать — подъём говорит об этом, а не молчит', () =>
+  raiseDemo(async ({ job }) => {
+    assert.equal(job.status, 'done')
+    assert.ok(String(job.error).includes('не смог начать («failed to construct executor»)') && String(job.error).includes('coordinator-brief.run_2.md'), job.error)
+  }, {
+    launchAnswers: [LAUNCH('term_ag', { prompt: { outcome: 'handed-to-terminal' } })],
+    screens: JSON.stringify({ ok: true, result: { terminal: { tail: ['> Ты координатор рана…', '⚠ failed to construct executor: plan model not specified; you must specify a valid model'] } } })
+  }))
+
+test('помощник моста, записанный движком координатором после прямого действия, координатором не считается', () => {
+  let engineCoords = ''
+  return withWorker(async (worker) => {
+    // Ран без координатора: панель действует напрямую — помощник делает run-use и движок записывает его.
+    await worker.request('task.retry', { runId: 'run_1', taskId: 'task_a' })
+    const helper = (await worker.request('bridge.info')).terminalId
+    assert.ok(helper, 'помощник создан')
+    engineCoords = `run_1|${helper}||1`
+    const runs = await worker.request('runs.list')
+    const run = runs.runs.find((r) => r.runId === 'run_1') as { hasCoordinator: boolean; coordinatorTerminal: string | null } | undefined
+    assert.ok(run, 'ран в списке')
+    assert.equal(run.hasCoordinator, false, 'ран без водителя так и показан')
+    assert.equal(run.coordinatorTerminal, null, 'хендл помощника не отдаётся как координатор')
+    // Второе действие над тем же раном — снова прямое, а не письмо в спящий терминал-помощник.
+    const again = await worker.request('task.retry', { runId: 'run_1', taskId: 'task_a' })
+    assert.equal(again.by, 'panel', 'панель действует сама')
+    assert.ok(!spawned().some((c) => c.includes('orchestration send')), 'письма в помощник не ушло')
+  }, { coordinators: () => engineCoords })
+})
+
 test('координатор упал не по вине аргументов — ран остаётся, с советом поднять водителя вручную', () =>
   raiseDemo(async ({ job }) => {
     assert.equal(job.status, 'done')
@@ -974,9 +1039,10 @@ test('координатор по шаблону: карточка coordinator-<
     const launch = spawned().find((c) => c.includes('orca agent launch')) ?? ''
     assert.ok(launch.includes("--agent 'codex'"), 'агент — из карточки флоу')
     assert.ok(launch.includes("--model 'gpt-5' --effort 'high'"), 'модель и effort — из карточки флоу')
-    assert.ok(launch.includes('FLOW-SPECIFIC-RULE-77'), 'текст карточки флоу — в брифе')
-    assert.ok(launch.includes('РОЛЬ И СПЕЦИФИКА ЭТОГО ФЛОУ'), 'бриф объявляет блок обязательным')
-    assert.ok(!launch.includes('GENERAL-CARD-RULE'), 'текст общей карточки в бриф не попадает')
+    const brief = briefOf(briefWrites('run_2')[0] ?? '')
+    assert.ok(brief.includes('FLOW-SPECIFIC-RULE-77'), 'текст карточки флоу — в брифе')
+    assert.ok(brief.includes('РОЛЬ И СПЕЦИФИКА ЭТОГО ФЛОУ'), 'бриф объявляет блок обязательным')
+    assert.ok(!brief.includes('GENERAL-CARD-RULE'), 'текст общей карточки в бриф не попадает')
     assert.ok(!launch.includes("--model 'opus'"), 'общая карточка не доклеивается по частям')
     const written = briefWrites('run_2')
     assert.ok(written.some((c) => briefOf(c).includes('FLOW-SPECIFIC-RULE-77')), 'файл брифа несёт специфику флоу')
@@ -1000,7 +1066,7 @@ test('координатор по шаблону: карточка чужого 
     const launch = spawned().find((c) => c.includes('orca agent launch')) ?? ''
     assert.ok(launch.includes("--agent 'codex'") && launch.includes("--model 'opus' --effort 'xhigh'"), 'агент, модель и effort — из общей карточки')
     assert.ok(!launch.includes('FLOW-SPECIFIC-RULE-77'), 'карточка другого флоу в бриф не попадает')
-    assert.ok(!launch.includes('GENERAL-CARD-RULE'), 'текст общей карточки не вкладывается: её правила уже в брифе')
+    assert.ok(!briefOf(briefWrites('run_2')[0] ?? '').includes('GENERAL-CARD-RULE'), 'текст общей карточки не вкладывается: её правила уже в брифе')
     assert.ok(!launch.includes('РОЛЬ И СПЕЦИФИКА ЭТОГО ФЛОУ'), 'пустого блока роли нет')
   }, {
     workers: {
@@ -1286,11 +1352,11 @@ test('«Перезапустить шаг», координатор на мес�
 test('бриф: на гейте — спросить и закончить ход; письмо из панели выполнить; после run_required — снова run-use', () =>
   raiseDemo(async ({ job }) => {
     assert.equal(job.status, 'done', job.error ?? '')
-    const launch = spawned().find((c) => c.includes('orca agent launch')) ?? ''
-    assert.ok(launch.includes('ЗАВЕРШИ ХОД'), 'координатор не держит ход на гейте')
-    assert.ok(!launch.includes('sleep 20'), 'десятиминутного опроса больше нет')
-    assert.ok(launch.includes('Гейт решён человеком') && launch.includes('Человек перезапустил шаг'), 'письма из панели — известный протокол')
-    assert.ok(launch.includes('run_required') && launch.includes('consumer_fenced') && launch.includes('run-use --id run_2'), 'восстановление, если ран отвязался')
+    const brief = briefOf(briefWrites('run_2')[0] ?? '')
+    assert.ok(brief.includes('ЗАВЕРШИ ХОД'), 'координатор не держит ход на гейте')
+    assert.ok(!brief.includes('sleep 20'), 'десятиминутного опроса больше нет')
+    assert.ok(brief.includes('Гейт решён человеком') && brief.includes('Человек перезапустил шаг'), 'письма из панели — известный протокол')
+    assert.ok(brief.includes('run_required') && brief.includes('consumer_fenced') && brief.includes('run-use --id run_2'), 'восстановление, если ран отвязался')
   }))
 
 // ---- адрес проекта через симлинк (переезд на другой логин) --------------------------------------
@@ -1452,7 +1518,7 @@ test('подъём рана: вписана папка воркспейса, а 
     const launch = spawned().find((c) => c.includes('orca agent launch')) ?? ''
     assert.ok(launch.includes(`path:${WS_ROOT}/momento-re`), 'координатор стартует в этом воркспейсе')
     assert.ok(!launch.includes('name:momento-re'), 'селектор name: по папке Орка не понимает — в брифе его нет')
-    assert.ok(launch.includes('name:YCLPRODUCT-68'), 'воркерам — имя воркспейса: ' + launch.slice(launch.indexOf('Ворктри воркеров'), launch.indexOf('Ворктри воркеров') + 60))
+    assert.ok(briefOf(briefWrites('run_2')[0] ?? '').includes('name:YCLPRODUCT-68'), 'воркерам — имя воркспейса')
     const auto = host.data().storage['auto.run_2'] as { worktreeName?: string; worktreePath?: string | null }
     assert.equal(auto.worktreeName, 'YCLPRODUCT-68', 'состояние рана хранит displayName')
     assert.equal(auto.worktreePath, `${WS_ROOT}/momento-re`, 'путь воркспейса известен сразу — панель привяжет ран и до запуска координатора')
