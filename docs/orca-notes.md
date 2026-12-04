@@ -113,8 +113,12 @@ components-панелей, не HTML. Анализ картинки модель
 
 - `orca agent installed --json` — агенты, которые Орка умеет запускать (id для `--agent`),
   ~0.2 с. Команды `orca agents list` нет; `orca agent list` — работающие сессии.
-- Каталог моделей `agent-model-catalog.db`: `rows(key, seq, value)`, ключ — `<агент>
+- Каталог моделей `agent-model-catalog.db`: `rows(key, seq, value)`, ключ — `<агент>\0
   <fingerprint>`. Свежие `value` — `z1:` + base64(zstd), magic `28 b5 2f fd`; старые — JSON.
+  **Это история, не текущее состояние**: строка на каждую конфигурацию агента, старые не
+  удаляются (claude: 4 строки, две ноября с glm-5.3, две декабря с glm-5.4). Нужна одна —
+  самая свежая по `discovered.at` (мс), при равенстве последняя по `seq`; иначе повторы и
+  устаревшие модели.
   В Node это `zlib.zstdDecompressSync` / `zstdCompressSync` (функции `zstdDeflate*` нет).
   Тесты Орка гоняет машинным Node (22.15), воркер — своим (24.22): zstd есть в обоих.
 - `orca agent launch --json`: хендл — `result.outcome.handle` (раньше `terminal.handle`);

@@ -1,6 +1,6 @@
 // Core editor logic: decode/emit round-trip through the real parser, validation, layout.
 import { assert, test } from 'orca/testing'
-import { autoLayout, decode, emit, mergeGraphs, validate } from './core'
+import { autoLayout, decode, emit, mergeGraphs, modelsForAgent, validate } from './core'
 import { parseTemplate } from '../workflow'
 import { parseYaml } from '../yaml'
 
@@ -158,4 +158,24 @@ test('on_skip: editor keeps the field on emit; validate mirrors the parser rules
   const base = decode(Y2)
   const merged = mergeGraphs(base, base, mine) // (base, outside, mine): моя правка on_skip при слиянии не теряется
   assert.deepEqual(merged.steps.find((s) => s.id === 'dev')?.onSkip, { goto: 'plan' }, 'mergeGraphs несёт on_skip')
+})
+
+test('modelsForAgent: полю «модель» — только модели агента шага, без чужих и повторов', () => {
+  const catalog = [
+    { id: 'opus', agent: 'claude' },
+    { id: 'sonnet', agent: 'claude' },
+    { id: 'gemini-4-neon', agent: 'antigravity' },
+    { id: 'opencode/beam-free', agent: 'opencode' }
+  ]
+  const cards = [
+    { agent: 'claude', model: 'sonnet' }, // уже есть в каталоге — повтора быть не должно
+    { agent: 'claude', model: 'glm-5.4' }, // модель из карточки проекта — доступна и без каталога
+    { agent: 'codex', model: 'gpt-5' }, // чужой агент
+    { agent: 'claude', model: null }
+  ]
+  assert.deepEqual(modelsForAgent(catalog, 'claude', cards), ['opus', 'sonnet', 'glm-5.4'], 'шаг на claude: его модели каталога + его же карточки')
+  assert.deepEqual(modelsForAgent(catalog, 'Antigravity', cards), ['gemini-4-neon'], 'агент сравнивается без учёта регистра')
+  assert.deepEqual(modelsForAgent(catalog, 'codex', cards), ['gpt-5'], 'агента нет в каталоге — остаются модели его карточек')
+  assert.deepEqual(modelsForAgent(catalog, '', cards), [], 'без агента списка нет')
+  assert.deepEqual(modelsForAgent(catalog, null, cards), [], 'агент не задан — списка нет')
 })

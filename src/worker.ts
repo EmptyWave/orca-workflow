@@ -3127,7 +3127,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   /** Строка каталога моделей Орки (`agent-model-catalog.db`). Свежие записи (Orca ≥ 1.4.287)
    *  лежат сжатыми — `z1:` + zstd в base64, — старые обычным JSON. Неразборчивая строка
    *  пропускается: список моделей не должен падать из-за формата чужой базы. */
-  function catalogDoc(row: string): { agent?: unknown; discovered?: { models?: unknown } } | null {
+  function catalogDoc(row: string): { agent?: unknown; discovered?: { models?: unknown; at?: unknown } } | null {
     try {
       const text = row.startsWith('z1:')
         ? typeof zlib.zstdDecompressSync === 'function'
@@ -3145,12 +3145,27 @@ export default function activate(orca: OrcaWorkerApi): void {
    *  карточки. Источник один — каталог Орки; отсюда же панель берёт модели дроп-дауна. */
   async function modelCatalog(): Promise<CatalogModel[]> {
     const out = await bridge.run(
-      `sqlite3 -readonly ${shellQuote(`${homedir()}/Library/Application Support/orca/agent-model-catalog.db`)} "SELECT value FROM rows;"`,
+      `sqlite3 -readonly ${shellQuote(`${homedir()}/Library/Application Support/orca/agent-model-catalog.db`)} "SELECT seq, value FROM rows ORDER BY seq;"`,
       10_000
     )
-    const models: CatalogModel[] = []
+    // Каталог хранит историю: по строке на каждую конфигурацию агента (отпечаток в ключе). Старые
+    // строки несут модели, которых у агента уже нет (glm-5.3 при текущих glm-5.4), и их склейка
+    // давала повторы. Актуальна одна строка на агента — самая свежая по времени обнаружения
+    // (`discovered.at`), при равенстве — последняя по seq.
+    type CatalogRow = { agent?: unknown; discovered?: { models?: unknown; at?: unknown } }
+    const newest = new Map<string, { at: number; seq: number; doc: CatalogRow }>()
     for (const chunk of out.split('\n')) {
-      const doc = catalogDoc(chunk.trim())
+      const bar = chunk.indexOf('|')
+      if (bar < 0) continue
+      const doc = catalogDoc(chunk.slice(bar + 1).trim())
+      if (!doc || typeof doc.agent !== 'string') continue
+      const seq = Number(chunk.slice(0, bar).trim()) || 0
+      const at = Number(doc.discovered?.at) || 0
+      const held = newest.get(doc.agent)
+      if (!held || at > held.at || (at === held.at && seq >= held.seq)) newest.set(doc.agent, { at, seq, doc })
+    }
+    const models: CatalogModel[] = []
+    for (const { doc } of newest.values()) {
       if (!doc || typeof doc.agent !== 'string') continue
       for (const m of asArray<Record<string, unknown>>(doc.discovered?.models)) {
         if (typeof m.id !== 'string') continue

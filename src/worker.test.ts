@@ -100,7 +100,9 @@ function makeHost(opts: { focus?: string; storage?: Record<string, unknown>; wor
     }
     if (command.includes('agent-model-catalog')) {
       // Строки каталога — по одной на линию: старые JSON, свежие сжаты (`z1:`, сцена catalogRows).
-      return opts.catalogRows ?? '{"agent":"claude","discovered":{"models":[{"id":"glm-5.3","label":"Glm 5.3"},{"id":"glm-5.3[1m]","label":"Glm 5.3 (1M context)"}]}}\n{"agent":"codex","discovered":{"models":[{"id":"gpt-5","label":"GPT-5"}]}}'
+      // sqlite отдаёт строки каталога как `seq|value`: старые — JSON, свежие — сжатые (`z1:`, сцена catalogRows).
+      const rows = (opts.catalogRows ?? '{"agent":"claude","discovered":{"models":[{"id":"glm-5.3","label":"Glm 5.3"},{"id":"glm-5.3[1m]","label":"Glm 5.3 (1M context)"}]}}\n{"agent":"codex","discovered":{"models":[{"id":"gpt-5","label":"GPT-5"}]}}').split('\n')
+      return rows.map((row, n) => `${n}|${row}`).join('\n')
     }
     if (command.includes('orca agent installed')) {
       // Нет сцены — как в старой Орке: команды нет, ответ пустой.
@@ -414,6 +416,29 @@ test('models.list: сжатые строки каталога (z1:) читают
       'мусор — не json'
     ].join('\n'),
     installedAgents: INSTALLED_AGENTS
+  }))
+
+test('models.list: каталог хранит историю конфигураций — берётся только свежая строка агента', () =>
+  withWorker(async (worker) => {
+    const answer = await worker.request('models.list')
+    assert.deepEqual(answer.models.map((m) => [m.agent, m.id]), [
+      ['claude', 'opus'],
+      ['claude', 'glm-5.4'],
+      ['claude', 'claude-fable-5-2'],
+      ['codex', 'gpt-6']
+    ], 'устаревшие glm-5.3 и повторы не попадают; при равном времени — последняя строка по seq')
+  }, {
+    catalogRows: [
+      // старая конфигурация claude (20 ноября): glm-5.3, которой у агента больше нет
+      JSON.stringify({ agent: 'claude', discovered: { at: 1795172811741, models: [{ id: 'glm-5.3' }, { id: 'opus' }, { id: 'claude-fable-5-1' }] } }),
+      // свежая (3 декабря) — и её же повтор с другим порядком: то же время, больший seq
+      JSON.stringify({ agent: 'claude', discovered: { at: 1796300595702, models: [{ id: 'glm-5.4' }, { id: 'opus' }, { id: 'claude-fable-5-2' }] } }),
+      JSON.stringify({ agent: 'claude', discovered: { at: 1796300595702, models: [{ id: 'opus' }, { id: 'glm-5.4' }, { id: 'claude-fable-5-2' }] } }),
+      // строка без времени обнаружения проигрывает любой строке с ним
+      JSON.stringify({ agent: 'codex', discovered: { models: [{ id: 'gpt-5' }] } }),
+      JSON.stringify({ agent: 'codex', discovered: { at: 1796300595800, models: [{ id: 'gpt-6' }] } })
+    ].join('\n'),
+    installedAgents: '{}'
   }))
 
 test('models.list без команды Орки: агенты пустые — панель дополнит агентами каталога', () =>

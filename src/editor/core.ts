@@ -60,6 +60,29 @@ function yamlScalar(value: string): string {
 }
 
 /** Steps in dependency order (stable), so the emitted file reads top to bottom. */
+/** Модель каталога Орки, как её видит редактор. */
+export type CatalogModelRef = { id: string; agent: string }
+
+/** Модели для поля «модель» — только те, что предлагает агент шага: из каталога Орки и из
+ *  карточек проекта с тем же агентом. Общего списка всех агентов здесь не было бы: для шага
+ *  на claude показывались opencode и gemini. Без агента списка нет. */
+export function modelsForAgent(
+  catalog: CatalogModelRef[],
+  agent: string | null | undefined,
+  cards: Array<{ agent: string; model: string | null }>
+): string[] {
+  const wanted = (agent ?? '').trim().toLowerCase()
+  if (wanted === '') return []
+  const out: string[] = []
+  const push = (id: string): void => {
+    const value = id.trim()
+    if (value !== '' && !out.includes(value)) out.push(value)
+  }
+  for (const m of catalog) if ((m.agent ?? '').trim().toLowerCase() === wanted) push(m.id)
+  for (const c of cards) if ((c.agent ?? '').trim().toLowerCase() === wanted && c.model) push(c.model)
+  return out
+}
+
 export function topoSortSteps(steps: WfStep[]): WfStep[] {
   const byId = new Map(steps.map((s) => [s.id, s]))
   const seen = new Set<string>()
