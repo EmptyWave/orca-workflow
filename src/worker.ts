@@ -33,6 +33,21 @@ export const librarySeams = {
   ensure: (path: string): void => mkdirSync(path, { recursive: true })
 }
 
+/** Швы тестов для уборки брошенных ранов (воркспейс удалён). */
+export const orphanSeams = {
+  now: (): number => Date.now(),
+  /** Как часто смотреть. */
+  sweepMs: 30_000,
+  /** Ран должен выглядеть брошенным столько времени подряд — две проверки в разные моменты. */
+  confirmMs: 60_000,
+  /** Каталог воркспейса создан позже рана больше чем на это — воркспейс удалили и подняли заново. */
+  rebornMs: 10 * 60_000,
+  sweep: null as null | ((now?: number) => Promise<string[]>)
+}
+
+/** Заголовок терминала-помощника моста (см. Bridge): не координатор ни в каком поколении. */
+const HELPER_TITLE = 'workflow-view-runner'
+
 const DEFAULT_REFRESH_MS = 10_000
 const MIN_REFRESH_MS = 2_000
 const MAX_REFRESH_MS = 120_000
@@ -237,6 +252,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     ]) as Promise<T | null>
   }
 
+  /** Раны с путём воркспейса, записанным при подъёме (а не вычисленным по имени): только такой
+   *  путь уборка брошенных ранов считает надёжным. Заполняется в listRuns. */
+  const runPathStored = new Set<string>()
+
   async function listRuns(): Promise<WfRun[]> {
     const result = await cli<{ runs?: unknown } | unknown[]>('orca orchestration run-list --limit 20 --json')
     const rows: Record<string, unknown>[] = Array.isArray(result)
@@ -289,11 +308,21 @@ export default function activate(orca: OrcaWorkerApi): void {
     } catch {
       // без дат панель возьмёт первый подходящий ран ворктри, как раньше
     }
+    runPathStored.clear()
     let liveTerminals: Set<string> | null = null
     if (runHandle.size > 0) {
       try {
-        const listing = await bridge.json<{ result?: { terminals?: Array<{ handle?: string }> } }>('orca terminal list --json')
-        liveTerminals = new Set((listing.result?.terminals ?? []).map((t) => t.handle ?? '').filter(Boolean))
+        const listing = await bridge.json<{ result?: { terminals?: Array<{ handle?: string; title?: string; agentIdentity?: string | null }> } }>('orca terminal list --json')
+        // Координатор — агент, и Орка помечает терминал агента строкой agentIdentity. Голый шелл
+        // этого поля не несёт вовсе (в JSON его нет): терминал-помощник моста (движок записывает
+        // его после прямого действия панели — run-use от помощника; после перезапуска Орки он
+        // называется «Terminal N») координатором не бывает, и мёртвый ран не должен выглядеть
+        // «с сессией».
+        liveTerminals = new Set(
+          (listing.result?.terminals ?? [])
+            .filter((t) => typeof t.agentIdentity === 'string' && t.agentIdentity !== '')
+            .map((t) => t.handle as string)
+        )
       } catch {
         // мост занят — считаем чаты по handle как живые (лучше лишний бейдж, чем ложное «можно удалять»)
       }
@@ -307,7 +336,10 @@ export default function activate(orca: OrcaWorkerApi): void {
         const meta = await storageGet<{ projectPath?: unknown; worktreePath?: unknown }>(`runmeta.${runId}`)
         if (meta && typeof meta === 'object') {
           const wp = meta.worktreePath
-          if (typeof wp === 'string' && wp !== '') worktreePath = wp
+          if (typeof wp === 'string' && wp !== '') {
+            worktreePath = wp
+            runPathStored.add(runId)
+          }
         }
         if (meta && typeof meta === 'object') {
           const path = meta.projectPath
@@ -318,8 +350,10 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (auto && typeof auto === 'object') {
           const path = auto.repoPath
           if (!projectPath && typeof path === 'string' && path !== '') projectPath = realPath(path)
-          if (typeof auto.worktreePath === 'string' && auto.worktreePath !== '') worktreePath = auto.worktreePath
-          else if (worktreePath === null && typeof auto.worktreeName === 'string' && typeof path === 'string' && path !== '') {
+          if (typeof auto.worktreePath === 'string' && auto.worktreePath !== '') {
+            worktreePath = auto.worktreePath
+            runPathStored.add(runId)
+          } else if (worktreePath === null && typeof auto.worktreeName === 'string' && typeof path === 'string' && path !== '') {
             worktreePath = `${homedir()}/orca/workspaces/${path.split('/').filter(Boolean).pop()}/${auto.worktreeName}`
           }
         }
@@ -612,6 +646,109 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   // ---- refresh + status bar --------------------------------------------------------------------
 
+  // ---- брошенные раны ---------------------------------------------------------------------------
+  /** Удаляет раны, чей воркспейс удалён. Такого рана продолжить нельзя, а в истории он жил
+   *  вечно — «при удалении воркспейса опять не удаляются раны». Два признака, по записанному
+   *  при подъёме пути:
+   *  - каталога нет, и Орка его больше не знает (воркспейс удалили и больше не поднимали);
+   *  - каталог создан заново позже рана больше чем на `rebornMs` — воркспейс удалили и подняли
+   *    опять с тем же именем, а раны прежней жизни остались (свой ворктри рана рождается
+   *    секундами позже самого рана, взятый готовый — много раньше, так что живые не попадают).
+   *  Активный ран не трогается: координатор сейчас работает или ждёт человека (сессия в state
+   *  working/blocked/waiting — спящий чат «done» не в счёт: Орка держит такие неделями), его
+   *  терминал жив, работают воркеры.
+   *  Решение подтверждается двумя проверками не ближе чем за `confirmMs`: разовый сбой чтения
+   *  не должен удалять чужой ран. */
+  let orphanSweepAt = 0
+  const orphanSeen = new Map<string, number>()
+  async function sweepOrphans(now: number = Date.now()): Promise<string[]> {
+    if (now - orphanSweepAt < orphanSeams.sweepMs) return []
+    orphanSweepAt = now
+    // Выключатель: настройка плагина purgeOrphans (в настройках Орки) — кто хочет хранить историю
+    // ранов удалённых воркспейсов, выключает уборку.
+    if ((await orca.settings.get('purgeOrphans')) === false) {
+      orphanSeen.clear()
+      return []
+    }
+    const runs = await listRuns()
+    const withPath = runs.filter((r) => r.worktreePath !== null && runPathStored.has(r.runId))
+    if (withPath.length === 0) {
+      orphanSeen.clear()
+      return []
+    }
+    // Одной командой: каждому пути — время создания каталога либо «нет».
+    const paths = [...new Set(withPath.map((r) => r.worktreePath as string))]
+    const quoted = (p: string): string => shellPath(p)
+    const statOut = await bridge.run(
+      paths.map((p) => `if [ -d ${quoted(p)} ]; then printf 'born|%s|%s\\n' "$(stat -f %B ${quoted(p)} 2>/dev/null)" ${quoted(p)}; else printf 'gone||%s\\n' ${quoted(p)}; fi`).join('; ')
+    )
+    const dirState = new Map<string, { kind: 'born'; epoch: number } | { kind: 'gone' }>()
+    for (const line of statOut.split('\n')) {
+      const [kind, value, ...rest] = line.split('|')
+      const path = rest.join('|')
+      if (path === '') continue
+      dirState.set(path, kind === 'born' && Number(value) > 0 ? { kind: 'born', epoch: Number(value) } : { kind: 'gone' })
+    }
+    let knownPaths: Set<string> | null = null
+    try {
+      const wts = await bridge.json<{ result?: { worktrees?: Array<{ path?: string }> } }>('orca worktree list --json')
+      knownPaths = new Set((wts.result?.worktrees ?? []).map((w) => w.path ?? '').filter(Boolean).map((p) => realPath(p)))
+    } catch {
+      knownPaths = null // списка нет — считаем, что воркспейс ещё есть: по отсутствию каталога не удаляем
+    }
+    // Занятые сессии: координатор работает или ждёт человека. Спящий чат (done) активностью
+    // не считается — иначе раны давно удалённых воркспейсов жили бы вечно.
+    const busySessions = new Set<string>()
+    try {
+      const agents = await bridge.json<{ result?: { agents?: Array<{ orcaSessionId?: string | null; state?: string | null }> } }>('orca agent list --json')
+      for (const a of agents.result?.agents ?? []) if (a.orcaSessionId && a.state && a.state !== 'done') busySessions.add(a.orcaSessionId)
+    } catch {
+      // списка сессий нет — активность рана решают терминал координатора и число его воркеров
+    }
+    const liveTerminals = new Set<string>()
+    try {
+      const listing = await bridge.json<{ result?: { terminals?: Array<{ handle?: string; title?: string; agentIdentity?: string | null }> } }>('orca terminal list --json')
+      for (const t of listing.result?.terminals ?? []) if (t.handle && typeof t.agentIdentity === 'string' && t.agentIdentity !== '') liveTerminals.add(t.handle)
+    } catch {
+      // терминалов нет — как выше
+    }
+    const candidates = new Map<string, string>()
+    for (const run of withPath) {
+      const path = run.worktreePath as string
+      const state = dirState.get(path)
+      let reason: string | null = null
+      if (state?.kind === 'gone' && knownPaths !== null && !knownPaths.has(realPath(path))) reason = 'воркспейс удалён'
+      if (state?.kind === 'born' && run.createdAt && Number.isFinite(Date.parse(`${run.createdAt.replace(' ', 'T')}Z`))) {
+        const created = Date.parse(`${run.createdAt.replace(' ', 'T')}Z`)
+        if (state.epoch * 1000 - created > orphanSeams.rebornMs) reason = 'воркспейс удалён и создан заново'
+      }
+      if (reason === null) continue
+      const active =
+        run.liveWorkers > 0 ||
+        (!!run.coordinatorSessionId && busySessions.has(run.coordinatorSessionId)) ||
+        (!!run.coordinatorTerminal && liveTerminals.has(run.coordinatorTerminal))
+      if (!active) candidates.set(run.runId, reason)
+    }
+    for (const id of [...orphanSeen.keys()]) if (!candidates.has(id)) orphanSeen.delete(id)
+    const purged: string[] = []
+    for (const [id, reason] of candidates) {
+      const first = orphanSeen.get(id) ?? now
+      orphanSeen.set(id, first)
+      if (now - first < orphanSeams.confirmMs) continue
+      orphanSeen.delete(id)
+      try {
+        await purgeRun(id)
+        purged.push(id)
+        orca.log(`ран ${id} удалён: ${reason}`)
+      } catch (error) {
+        orca.log(`ран ${id} не удалось удалить (${reason}): ${message(error)}`)
+      }
+    }
+    if (purged.length > 0) void refresh()
+    return purged
+  }
+  orphanSeams.sweep = (now?: number) => sweepOrphans(now ?? Date.now())
+
   async function refresh(): Promise<void> {
     if (refreshing || !everUsed) return
     refreshing = true
@@ -648,6 +785,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         })
       }
       await updateStatusBar(snap)
+      // Брошенные раны (воркспейс удалён) убираются сами; отказ уборки не мешает обновлению.
+      void sweepOrphans().catch((error) => orca.log(`уборка брошенных ранов: ${message(error)}`))
       // Auto-pilot: drive the pipeline forward off the same snapshot.
       if (runId) void autopilot(runId, snap).catch((error) => orca.log(`autopilot: ${message(error)}`))
     } finally {

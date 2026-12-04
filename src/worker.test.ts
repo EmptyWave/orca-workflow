@@ -60,7 +60,7 @@ const CARDS: Record<string, string> = {
 /** Ответ команды мока: строка — stdout; объект с __throw — отказ (как у execFile: stdout, stderr, код выхода). */
 type Canned = string | { __throw: true; stdout: string; stderr: string }
 
-function makeHost(opts: { focus?: string; storage?: Record<string, unknown>; workerRead?: string; inbox?: string; workerList?: string; dispatchTimes?: string; tasks?: string; gates?: string; ready?: string; workspaces?: unknown[]; repoPath?: string; workers?: Record<string, string>; dropWorkers?: string[]; runId?: string | (() => string); runList?: string; coordinators?: string | (() => string); closedTasks?: string; mailClosesGate?: boolean; sendAnswer?: string; settings?: Record<string, unknown>; library?: { bundled?: boolean; own?: string[] }; projectLacks?: string[]; catalogRows?: string; installedAgents?: string; launchAnswers?: string[]; terminals?: string; launchRefusal?: string; screens?: string; projectWorkerFiles?: Record<string, string> } = {}) {
+function makeHost(opts: { focus?: string; storage?: Record<string, unknown>; workerRead?: string; inbox?: string; workerList?: string; dispatchTimes?: string; tasks?: string; gates?: string; ready?: string; workspaces?: unknown[]; repoPath?: string; workers?: Record<string, string>; dropWorkers?: string[]; runId?: string | (() => string); runList?: string; coordinators?: string | (() => string); closedTasks?: string; mailClosesGate?: boolean; sendAnswer?: string; settings?: Record<string, unknown>; library?: { bundled?: boolean; own?: string[] }; projectLacks?: string[]; catalogRows?: string; installedAgents?: string; launchAnswers?: string[]; terminals?: string; launchRefusal?: string; screens?: string; projectWorkerFiles?: Record<string, string>; orphanStat?: string; agentList?: string } = {}) {
   let created = 0
   let mailSent = false // координатору уже отправили письмо из панели
   const createdWorktrees: string[] = [] // что «создала» команда worktree create в этой сцене
@@ -103,6 +103,16 @@ function makeHost(opts: { focus?: string; storage?: Record<string, unknown>; wor
       // sqlite отдаёт строки каталога как `seq|value`: старые — JSON, свежие — сжатые (`z1:`, сцена catalogRows).
       const rows = (opts.catalogRows ?? '{"agent":"claude","discovered":{"models":[{"id":"glm-5.3","label":"Glm 5.3"},{"id":"glm-5.3[1m]","label":"Glm 5.3 (1M context)"}]}}\n{"agent":"codex","discovered":{"models":[{"id":"gpt-5","label":"GPT-5"}]}}').split('\n')
       return rows.map((row, n) => `${n}|${row}`).join('\n')
+    }
+    if (command.startsWith('if [ -d ') && command.includes("printf '")) {
+      // Уборка брошенных ранов: одной командой спрашивает каждый путь воркспейса
+      // (проверка каталогов воркфлоу начинается так же, но без printf — она ниже).
+      // Сцена orphanStat — `born|<epoch>|<path>` или `gone||<path>` по строке на путь.
+      return opts.orphanStat ?? ''
+    }
+    if (command.includes('orca agent list')) {
+      // Живые сессии Орки: `[{ orcaSessionId, … }]`.
+      return opts.agentList ?? ''
     }
     if (command.includes('orca agent installed')) {
       // Нет сцены — как в старой Орке: команды нет, ответ пустой.
@@ -343,7 +353,7 @@ const spawned = (): string[] => spawnedCommands
 
 async function withWorker(
   fn: (worker: Awaited<ReturnType<typeof mountWorker>>, host: MockHost, ensured: string[]) => Promise<void>,
-  opts: { focus?: string; storage?: Record<string, unknown>; workerRead?: string; inbox?: string; workerList?: string; dispatchTimes?: string; workspaces?: unknown[]; repoPath?: string; workers?: Record<string, string>; dropWorkers?: string[]; runId?: string | (() => string); runList?: string; coordinators?: string | (() => string); closedTasks?: string; mailClosesGate?: boolean; sendAnswer?: string; settings?: Record<string, unknown>; library?: { bundled?: boolean; own?: string[] }; projectLacks?: string[]; catalogRows?: string; installedAgents?: string; launchAnswers?: string[]; terminals?: string; launchRefusal?: string; screens?: string; projectWorkerFiles?: Record<string, string> } = {}
+  opts: { focus?: string; storage?: Record<string, unknown>; workerRead?: string; inbox?: string; workerList?: string; dispatchTimes?: string; workspaces?: unknown[]; repoPath?: string; workers?: Record<string, string>; dropWorkers?: string[]; runId?: string | (() => string); runList?: string; coordinators?: string | (() => string); closedTasks?: string; mailClosesGate?: boolean; sendAnswer?: string; settings?: Record<string, unknown>; library?: { bundled?: boolean; own?: string[] }; projectLacks?: string[]; catalogRows?: string; installedAgents?: string; launchAnswers?: string[]; terminals?: string; launchRefusal?: string; screens?: string; projectWorkerFiles?: Record<string, string>; orphanStat?: string; agentList?: string } = {}
 ): Promise<void> {
   const host = makeHost(opts)
   const canned = currentCanned as (command: string) => Canned
@@ -845,7 +855,7 @@ test('запуск координатора: два голых шелла под
 /** Поднимает демо-ран из библиотеки на заданных карточках (поверх базовых), ждёт окончания job. */
 function raiseDemo(
   fn: (r: { job: any; worker: Awaited<ReturnType<typeof mountWorker>>; host: MockHost }) => Promise<void>,
-  scene: { workers?: Record<string, string>; dropWorkers?: string[]; worktreeName?: string; launchAnswers?: string[]; terminals?: string; agent?: string; raiseModel?: string; raiseEffort?: string; settings?: Record<string, unknown>; catalogRows?: string; installedAgents?: string; launchRefusal?: string; screens?: string; projectWorkerFiles?: Record<string, string> } = {}
+  scene: { workers?: Record<string, string>; dropWorkers?: string[]; worktreeName?: string; launchAnswers?: string[]; terminals?: string; agent?: string; raiseModel?: string; raiseEffort?: string; settings?: Record<string, unknown>; catalogRows?: string; installedAgents?: string; launchRefusal?: string; screens?: string; projectWorkerFiles?: Record<string, string>; orphanStat?: string; agentList?: string } = {}
 ): Promise<void> {
   return withWorker(async (worker, host) => {
     // agent '' — форма не тронута: координатор по карточке (так шлёт панель с вариантом «по карточке»).
@@ -1002,7 +1012,7 @@ test('помощник моста, записанный движком коор�
     await worker.request('task.retry', { runId: 'run_1', taskId: 'task_a' })
     const helper = (await worker.request('bridge.info')).terminalId
     assert.ok(helper, 'помощник создан')
-    engineCoords = `run_1|${helper}||1`
+    engineCoords = `run_1|${helper}|||1`
     const runs = await worker.request('runs.list')
     const run = runs.runs.find((r) => r.runId === 'run_1') as { hasCoordinator: boolean; coordinatorTerminal: string | null } | undefined
     assert.ok(run, 'ран в списке')
@@ -1434,6 +1444,137 @@ test('бриф: на гейте — спросить и закончить хо�
     assert.ok(!brief.includes('sleep 20'), 'десятиминутного опроса больше нет')
     assert.ok(brief.includes('Гейт решён человеком') && brief.includes('Человек перезапустил шаг'), 'письма из панели — известный протокол')
     assert.ok(brief.includes('run_required') && brief.includes('consumer_fenced') && brief.includes('run-use --id run_2'), 'восстановление, если ран отвязался')
+  }))
+
+// ---- брошенные раны: воркспейс удалён -----------------------------------------------------------
+const WT_GONE = '/Users/tester/orca/workspaces/demo/gone-wt'
+const WT_REBORN = '/Users/tester/orca/workspaces/demo/reborn-wt'
+const WT_OWN = '/Users/tester/orca/workspaces/demo/own-wt'
+const sweep = () => main.orphanSeams.sweep as (now?: number) => Promise<string[]>
+const utc = (text: string): number => Math.floor(Date.parse(`${text.replace(' ', 'T')}Z`) / 1000)
+const T0 = 1_000_000
+const later = (): number => T0 + main.orphanSeams.confirmMs + 1
+const purgedFromEngine = (id: string): boolean => spawned().some((c) => c.includes(`DELETE FROM runs WHERE id = '${id}';`))
+
+test('ран удалённого воркспейса убирается сам — после двух проверок с интервалом', () =>
+  withWorker(async (worker, host) => {
+    assert.deepEqual(await sweep()(T0), [], 'первая проверка только запоминает кандидата')
+    assert.ok(!spawned().some((c) => c.includes('DELETE FROM runs')), 'сразу ничего не удалено')
+    assert.deepEqual(await sweep()(later()), ['run_1'], 'вторая проверка, через минуту, удаляет')
+    assert.ok(purgedFromEngine('run_1'), 'записи рана в движке удалены')
+    assert.equal(host.data().storage['auto.run_1'], undefined, 'мета плагина чиста')
+  }, {
+    storage: { 'auto.run_1': { worktreePath: WT_GONE, worktreeName: 'gone-wt', repoPath: '/x/biz.erp' } },
+    orphanStat: `gone||${WT_GONE}`
+  }))
+
+test('воркспейс удалили и подняли заново: раны прежней жизни уходят, ран создавший этот ворктри — остаётся', () =>
+  withWorker(async () => {
+    assert.deepEqual(await sweep()(T0), [])
+    assert.deepEqual(await sweep()(later()), ['run_1'], 'run_1 создан за час до рождения каталога — он из прежнего воркспейса')
+    assert.ok(purgedFromEngine('run_1') && !purgedFromEngine('run_2'), 'run_2 создан за 7 секунд до каталога — это его ворктри')
+  }, {
+    runList: '{"ok":true,"result":{"runs":[{"runId":"run_1","objective":"A"},{"runId":"run_2","objective":"B"}]}}',
+    // created движка: run_1 — 10:00, run_2 — 11:00 (UTC)
+    storage: {
+      'auto.run_1': { worktreePath: WT_REBORN, worktreeName: 'reborn-wt', repoPath: '/x/biz.erp' },
+      'auto.run_2': { worktreePath: WT_OWN, worktreeName: 'own-wt', repoPath: '/x/biz.erp' }
+    },
+    orphanStat: [`born|${utc('2026-11-17 10:00:00') + 3600}|${WT_REBORN}`, `born|${utc('2026-11-17 11:00:00') + 7}|${WT_OWN}`].join('\n')
+  }))
+
+test('активный ран не трогается, каким бы брошенным он ни выглядел', () =>
+  withWorker(async () => {
+    assert.deepEqual(await sweep()(T0), [])
+    assert.deepEqual(await sweep()(later()), [], 'у рана живой терминал координатора — не удаляем')
+    assert.ok(!spawned().some((c) => c.includes('DELETE FROM runs')))
+  }, {
+    storage: { 'auto.run_1': { worktreePath: WT_GONE, worktreeName: 'gone-wt', repoPath: '/x/biz.erp' } },
+    orphanStat: `gone||${WT_GONE}`,
+    // id | handle терминала | orca-сессия | generation | consumer_generation
+    coordinators: 'run_1|term_live|||1',
+    terminals: JSON.stringify({ ok: true, result: { terminals: [{ handle: 'term_live', title: 'Terminal 2', agentIdentity: 'claude' }] } })
+  }))
+
+const chatSession = (state: string): string =>
+  JSON.stringify({ ok: true, result: { agents: [{ kind: 'chat', agent: 'claude', state, orcaSessionId: 'sess_coord', worktreeId: 'wt:gone' }] } })
+const SESSION_RUN = {
+  storage: { 'auto.run_1': { worktreePath: WT_GONE, worktreeName: 'gone-wt', repoPath: '/x/biz.erp' } },
+  orphanStat: `gone||${WT_GONE}`,
+  // id | handle | orca-сессия | generation | consumer_generation: координатор — чат
+  coordinators: 'run_1||sess_coord|1|1'
+}
+
+for (const state of ['working', 'waiting', 'blocked']) {
+  test(`координатор сейчас ${state} — ран не трогаем`, () =>
+    withWorker(async () => {
+      assert.deepEqual(await sweep()(T0), [])
+      assert.deepEqual(await sweep()(later()), [], 'координатор занят — ран не удалён')
+      assert.ok(!spawned().some((c) => c.includes('DELETE FROM runs')))
+    }, { ...SESSION_RUN, agentList: chatSession(state) }))
+}
+
+test('спящий чат координатора (done) мёртвый ран не спасает', () =>
+  withWorker(async () => {
+    assert.deepEqual(await sweep()(T0), [])
+    assert.deepEqual(await sweep()(later()), ['run_1'], 'Орка держит чаты неделями — это не активность')
+  }, { ...SESSION_RUN, agentList: chatSession('done') }))
+
+test('терминал-помощник моста не спасает мёртвый ран и не считается его координатором', () =>
+  withWorker(async (worker) => {
+    const runs = await worker.request('runs.list')
+    assert.equal(runs.runs.find((r) => r.runId === 'run_1')?.hasCoordinator, false, 'помощник — не сессия координатора')
+    assert.deepEqual(await sweep()(T0), [])
+    assert.deepEqual(await sweep()(later()), ['run_1'])
+  }, {
+    storage: { 'auto.run_1': { worktreePath: WT_GONE, worktreeName: 'gone-wt', repoPath: '/x/biz.erp' } },
+    orphanStat: `gone||${WT_GONE}`,
+    coordinators: 'run_1|term_helper9|||1',
+    terminals: JSON.stringify({ ok: true, result: { terminals: [{ handle: 'term_helper9', title: 'workflow-view-runner' }] } })
+  }))
+
+test('голый шелл, записанный движком координатором (бывший помощник после перезапуска Орки), — не сессия', () =>
+  withWorker(async (worker) => {
+    const runs = await worker.request('runs.list')
+    assert.equal(runs.runs.find((r) => r.runId === 'run_1')?.hasCoordinator, false, 'терминал без агента — не координатор')
+    assert.deepEqual(await sweep()(T0), [])
+    assert.deepEqual(await sweep()(later()), ['run_1'])
+  }, {
+    storage: { 'auto.run_1': { worktreePath: WT_GONE, worktreeName: 'gone-wt', repoPath: '/x/biz.erp' } },
+    orphanStat: `gone||${WT_GONE}`,
+    coordinators: 'run_1|term_shell8|||1',
+    terminals: JSON.stringify({ ok: true, result: { terminals: [{ handle: 'term_shell8', title: 'Terminal 8' }] } }) // у голого шелла поля agentIdentity нет вовсе
+  }))
+
+test('каталога нет, но Орка ещё знает воркспейс — ран остаётся', () =>
+  withWorker(async () => {
+    assert.deepEqual(await sweep()(T0), [])
+    assert.deepEqual(await sweep()(later()), [], 'список Орки важнее файловой системы: том мог просто не смонтироваться')
+  }, {
+    storage: { 'auto.run_1': { worktreePath: WT_GONE, worktreeName: 'gone-wt', repoPath: '/x/biz.erp' } },
+    orphanStat: `gone||${WT_GONE}`,
+    workspaces: [{ id: 'wt:gone', kind: 'worktree', name: 'gone-wt', path: WT_GONE, branch: 'feat/x', project: 'repo:1', hostId: 'local' }]
+  }))
+
+test('уборку можно выключить настройкой purgeOrphans — тогда брошенные раны остаются', () =>
+  withWorker(async () => {
+    assert.deepEqual(await sweep()(T0), [])
+    assert.deepEqual(await sweep()(later()), [], 'выключено — ничего не удаляется')
+    assert.ok(!spawned().some((c) => c.includes('DELETE FROM runs')))
+  }, {
+    storage: { 'auto.run_1': { worktreePath: WT_GONE, worktreeName: 'gone-wt', repoPath: '/x/biz.erp' } },
+    orphanStat: `gone||${WT_GONE}`,
+    settings: { purgeOrphans: false }
+  }))
+
+test('путь, вычисленный по имени (ран без записанного пути), уборка не рассматривает', () =>
+  withWorker(async () => {
+    assert.deepEqual(await sweep()(T0), [])
+    assert.deepEqual(await sweep()(later()), [])
+    assert.ok(!spawned().some((c) => c.includes('DELETE FROM runs')))
+  }, {
+    storage: { 'auto.run_1': { repoPath: '/x/biz.erp', worktreeName: 'ghost-wt' } },
+    orphanStat: `gone||/Users/tester/orca/workspaces/biz.erp/ghost-wt`
   }))
 
 // ---- адрес проекта через симлинк (переезд на другой логин) --------------------------------------

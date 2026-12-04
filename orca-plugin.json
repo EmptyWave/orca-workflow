@@ -84,6 +84,12 @@
         "title": "Auto-pilot: start ready steps, drive review loops (gates still stop for you)",
         "type": "boolean",
         "default": true
+      },
+      {
+        "key": "purgeOrphans",
+        "title": "Remove runs of deleted workspaces automatically",
+        "type": "boolean",
+        "default": true
       }
     ]
   },
