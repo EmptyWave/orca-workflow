@@ -262,7 +262,8 @@
         workspaces: undefined,     // воркспейсы Орки — блокировка поля «ветка» и подсказка «существует: ран поднимется в нём»
         workspacesAt: 0,           // когда список прочитан (свежесть — WORKSPACES_TTL_MS)
         objective: '', baseBranch: '', worktreeName: '', branch: '', context: '', ctxSessions: undefined, ctxPicked: [], ctxCustom: false, ctxFilter: '',
-        agent: '', defaultAgent: 'claude', model: '', effort: '', worktree: '', raiseModel: '', models: undefined, agents: null, modelsAt: 0, modelOpen: false, agentOpen: false,
+        agent: '', defaultAgent: 'claude', model: '', effort: '', worktree: '', raiseModel: '', raiseEffort: '', effortOpen: false, models: undefined, agents: null, modelsAt: 0, modelOpen: false, agentOpen: false,
+        cardOpen: false, card: null, cardList: '', cardPromptOpen: false, noticeTone: 'danger',
         startFor: null,           // task id with the start form open
         openStep: {},            // task ids expanded: gate, report, retry live inside the step (несколько одновременно)
         reports: {},              // taskId -> worker report text (fetched on demand)
@@ -281,18 +282,29 @@
       const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
       const req = (name, input, timeoutMs = 30000) => orca.plugin.request(name, input, { timeoutMs })
       const short = (id, p) => (id || '').replace(p, '')
-      const setNotice = (m) => { S.notice = m; render() }
+      // tone 'ok' — зелёная полоса для подтверждений (сохранено, скопировано); иначе — красная, для ошибок.
+      const setNotice = (m, tone) => { S.notice = m; S.noticeTone = tone === 'ok' ? 'ok' : 'danger'; render() }
       const setBusy = (m) => { S.busy = m; render() }
 
       // persistence (the plugin's own storage, shared with the worker)
       const PERSIST = {
         tab: (v) => ['runs', 'templates', 'history', 'settings'].includes(v),
         runId: () => true, tplSource: (v) => ['library', 'project'].includes(v),
-        tplId: () => true, objective: () => true, baseBranch: () => true, worktreeName: () => true, branch: () => true, context: () => true, ctxPicked: () => true, raiseModel: () => true,
+        tplId: () => true, objective: () => true, baseBranch: () => true, worktreeName: () => true, branch: () => true, context: () => true, ctxPicked: () => true, raiseModel: () => true, raiseEffort: () => true,
         agent: () => true, model: () => true, effort: () => true, worktree: () => true
       }
       const remember = async (key, value) => {
-        S[key] = value
+        // Точечный ключ («cfg.libraryDir», «card.spec») пишет во вложенное состояние: раньше
+        // значение ложилось плоским ключом рядом, и введённый каталог библиотеки не применялся.
+        if (key.includes('.')) {
+          const parts = key.split('.')
+          let at = S
+          for (const part of parts.slice(0, -1)) {
+            if (!at[part] || typeof at[part] !== 'object') at[part] = {}
+            at = at[part]
+          }
+          at[parts[parts.length - 1]] = value
+        } else S[key] = value
         if (PERSIST[key] && PERSIST[key](value)) await orca.storage.set('html.' + key, value).catch(() => {})
       }
       const recall = async () => {
@@ -694,6 +706,7 @@
             branch: S.branch.trim() === '' ? null : S.branch.trim(),
             context: ctxValue(),
             raiseModel: S.raiseModel.trim() === '' ? null : S.raiseModel.trim(),
+            raiseEffort: S.raiseModel.trim() === '' || S.raiseEffort.trim() === '' ? null : S.raiseEffort.trim(),
             worktreeName: S.worktreeName.trim(), agent: S.agent
           })
           for (let i = 0; i < 40; i++) {
@@ -760,7 +773,7 @@
           // notice / busy
           const nb = document.getElementById('notice')
           nb.innerHTML = S.notice
-            ? `<div class="callout danger">${S.notice}<button class="btn ghost mini" data-act="dismiss" style="float:right">×</button></div>`
+            ? `<div class="callout ${S.noticeTone === 'ok' ? 'ok' : 'danger'}">${S.notice}<button class="btn ghost mini" data-act="dismiss" style="float:right">×</button></div>`
             : S.busy ? `<div class="callout tiny">${esc(S.busy)}…</div>` : ''
           el().innerHTML = S.tab === 'runs' ? viewRuns() : S.tab === 'templates' ? viewTemplates() : S.tab === 'history' ? viewHistory() : viewSettings()
           wire()
@@ -797,11 +810,65 @@
             },
             'agent-open': () => { S.agentOpen = !S.agentOpen; render(); if (S.agentOpen && modelsStale()) void loadModels().then(() => render()) },
             'agent-pick': () => {
-              // Смена агента сбрасывает модель: модели у агентов разные, прежняя чужому не подойдёт.
-              if (arg !== S.agent) { S.raiseModel = ''; void remember('raiseModel', '') }
+              // Смена агента сбрасывает модель и погружение: модели у агентов разные, прежние чужому не подойдут.
+              if (arg !== S.agent) { S.raiseModel = ''; S.raiseEffort = ''; void remember('raiseModel', ''); void remember('raiseEffort', '') }
               S.agent = arg; void remember('agent', arg); render()
             },
-            'model-pick': () => { S.raiseModel = arg; void remember('raiseModel', arg); render() },
+            'model-pick': () => {
+              // Effort едет только вместе с моделью; новая модель может его не поддерживать
+              // (у gemini-4-carbon нет xhigh) — тогда сбрасываем, иначе Орка откажет в запуске.
+              S.raiseModel = arg; void remember('raiseModel', arg)
+              if (arg === '' || !effortOptions(S.agent, arg).levels.includes(S.raiseEffort)) { S.raiseEffort = ''; void remember('raiseEffort', '') }
+              render()
+            },
+            'effort-open': () => { S.effortOpen = !S.effortOpen; render() },
+            'effort-pick': () => { S.raiseEffort = arg; void remember('raiseEffort', arg); render() },
+            'card-edit': () => {
+              const tpl = (S.templates || []).find((t) => t.id === S.tplId) || (S.templates || [])[0]
+              if (!tpl) return
+              S.card = cardDraft(tpl, initialCardScope(tpl)); S.cardOpen = true; S.cardList = ''; S.cardPromptOpen = false
+              S.agentOpen = false; S.modelOpen = false; S.effortOpen = false
+              render()
+            },
+            'card-cancel': () => { S.cardOpen = false; S.card = null; render() },
+            // Смена области карточки — другой файл: черновик берётся из него, а не переносится через файлы.
+            'card-scope': () => {
+              const tpl = (S.templates || []).find((t) => t.id === S.tplId) || (S.templates || [])[0]
+              if (tpl) S.card = cardDraft(tpl, arg === 'general' ? 'general' : 'flow')
+              render()
+            },
+            'card-agent-open': () => { S.cardList = S.cardList === 'agent' ? '' : 'agent'; render() },
+            'card-agent-pick': () => {
+              if (S.card) { S.card.agent = arg; S.card.model = ''; S.card.effort = '' }
+              render()
+            },
+            'card-model-open': () => { S.cardList = S.cardList === 'model' ? '' : 'model'; render() },
+            'card-model-pick': () => {
+              if (S.card) { S.card.model = arg; if (arg === '' || !effortOptions(S.card.agent, arg).levels.includes(S.card.effort)) S.card.effort = '' }
+              render()
+            },
+            'card-effort-open': () => { S.cardList = S.cardList === 'effort' ? '' : 'effort'; render() },
+            'card-effort-pick': () => { if (S.card) S.card.effort = arg; render() },
+            'card-prompt': () => { S.cardPromptOpen = !S.cardPromptOpen; render() },
+            'card-save': async () => {
+              const tpl = (S.templates || []).find((t) => t.id === S.tplId) || (S.templates || [])[0]
+              const d = S.card
+              if (!tpl || !d || !S.project) return
+              const slug = cardSlug(d.scope, tpl)
+              setBusy('сохранение карточки координатора')
+              try {
+                await req('workers.save', {
+                  projectPath: S.project.path, slug, agent: d.agent,
+                  model: d.model.trim() === '' ? null : d.model.trim(),
+                  effort: d.model.trim() === '' || d.effort.trim() === '' ? null : d.effort.trim(),
+                  spec: d.spec, fallback: d.fallback || [], swarm: d.swarm || undefined
+                }, 30000)
+                S.busy = null; S.cardOpen = false; S.card = null; S.templates = null
+                // Перечитка шаблонов чистит уведомление — объявляем о сохранении после неё.
+                await loadTemplates()
+                setNotice(`Карточка «${esc(slug)}» сохранена: ${lineOf(d.agent, d.model, d.effort)}. Координатор «по карточке» поднимется с ней.`, 'ok')
+              } catch (e) { S.busy = null; setNotice(esc(e.message || e)) }
+            },
             'ctx-toggle': () => {
               if (arg === 'custom') { S.ctxCustom = !S.ctxCustom; render(); return }
               const i = Number(arg)
@@ -1040,7 +1107,7 @@
           if (snap.pilot.driver === 'coordinator') {
             // Кем запущен координатор (агент · модель) — из формы или по карточке; у старых ранов неизвестно.
             const led = snap.pilot.coordinator
-              ? ` — ${esc(snap.pilot.coordinator.agent)}${snap.pilot.coordinator.model ? ' · ' + esc(snap.pilot.coordinator.model) : ''}`
+              ? ` — ${lineOf(snap.pilot.coordinator.agent, snap.pilot.coordinator.model, snap.pilot.coordinator.effort).replace(/ · (модель|погружение) агента/g, '')}`
               : ' — агент'
             pilotBox = `<div class="tiny muted" style="margin:2px 0 8px">Ран ведёт координатор${led}${snap.pilot.stopped ? ' — стоп: ' + esc(snap.pilot.stopped) : ''} · шагов ${done}/${total}. Сессия координатора — чат в workspace проекта: задачи, вопросы и эскалации туда.</div>`
           } else if (snap.pilot.stopped) {
@@ -1370,16 +1437,168 @@
         if (!card) return ''
         return [card.agent, card.model, card.effort].filter(Boolean).map(esc).join(' · ')
       }
+      /** Уровни погружения, которые Орка примет при запуске. Первым — правило агента из Орки, когда
+       *  уровни от модели не зависят (у antigravity — low / medium / high: xhigh Орка отклоняет,
+       *  даже если каталог моделей его перечисляет); затем — уровни модели из каталога; каталог не
+       *  знает — запасной список по агенту. */
+      function effortOptions(agent, model) {
+        const a = String(agent || '').toLowerCase()
+        const installed = (S.agents || []).find((x) => String(x.id || '').toLowerCase() === a)
+        if (installed && Array.isArray(installed.efforts) && installed.efforts.length > 0) return { levels: installed.efforts.slice(), known: true }
+        const entry = model ? (S.models || []).find((m) => (m.agent || '').toLowerCase() === a && m.id === model) : null
+        if (entry && entry.effortsKnown && (entry.efforts || []).length > 0) return { levels: entry.efforts.slice(), known: true }
+        if (a.startsWith('claude')) return { levels: ['low', 'medium', 'high', 'xhigh', 'max'], known: false }
+        if (a.startsWith('codex')) return { levels: ['minimal', 'low', 'medium', 'high'], known: false }
+        return { levels: ['low', 'medium', 'high'], known: false }
+      }
+      /** Имя модели, каким его видит Орка: алиас «opus» на прокси разворачивается, например, в «glm-5.4». */
+      function modelNote(agent, model) {
+        const a = String(agent || '').toLowerCase()
+        const entry = model ? (S.models || []).find((m) => (m.agent || '').toLowerCase() === a && m.id === model) : null
+        return entry && entry.label && entry.label.toLowerCase() !== String(model).toLowerCase() ? entry.label : ''
+      }
+      const modelShown = (agent, model) => (model ? `${model}${modelNote(agent, model) ? ` → ${modelNote(agent, model)}` : ''}` : '')
+      /** Строка «агент · модель · погружение»; чего нет — то умолчание агента. */
+      const lineOf = (agent, model, effort) =>
+        [agent, modelShown(agent, model) || 'модель агента', effort || 'погружение агента'].map(esc).join(' · ')
+      /** «1 строка, 2 строки, 5 строк». */
+      const plural = (n, forms) => forms[(n % 10 === 1 && n % 100 !== 11) ? 0 : (n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 10 || n % 100 >= 20)) ? 1 : 2]
+      /** То же, но только то, что в карточке реально задано. */
+      const compactOf = (agent, model, effort) => [agent, modelShown(agent, model), effort].filter(Boolean).map(esc).join(' · ')
+      /** Кем будет запущен координатор — то же правило, что в воркере (coordinatorLaunch):
+       *  «по карточке» — карточка целиком; выбранный в форме агент сильнее карточки; effort едет
+       *  только вместе с моделью. */
+      function coordinatorPlan(tpl) {
+        const card = tpl.coordinator || null
+        const cardAgent = card ? card.agent : null
+        const cardModel = cardAgent && card.model ? card.model : null
+        const cardEffort = cardModel && card.effort ? card.effort : null
+        const agent = S.agent !== '' ? S.agent : cardAgent || S.defaultAgent
+        const model = S.raiseModel !== '' ? S.raiseModel : S.agent === '' ? cardModel : null
+        const effort = !model ? null : S.raiseEffort !== '' ? S.raiseEffort : agent === cardAgent && model === cardModel ? cardEffort : null
+        return { agent, model, effort, source: S.agent !== '' ? 'form' : cardAgent ? 'card' : 'default', card }
+      }
       /** Итог формы: кем будет запущен координатор — по карточке или по выбору в форме. */
       function coordinatorLine(tpl) {
-        const card = tpl.coordinator || null
-        if (S.agent === '') {
-          if (!card) return `координатор: <code>${esc(S.defaultAgent)}</code> · модель агента по умолчанию — карточки координатора нет`
-          return `координатор: <code>${coordinatorCardLine(card)}</code> — по карточке «${esc(card.slug)}»`
+        const plan = coordinatorPlan(tpl)
+        const opt = effortOptions(plan.agent, plan.model)
+        const unsupported = plan.effort && opt.known && !opt.levels.includes(plan.effort)
+          ? ` ⚠ модель не поддерживает погружение ${esc(plan.effort)} — доступны: ${opt.levels.map(esc).join(', ')}; ран не поднимется`
+          : ''
+        const head = `координатор: <code>${lineOf(plan.agent, plan.model, plan.effort)}</code>${unsupported}`
+        if (plan.source === 'form') {
+          const c = plan.card
+          return `${head} — из формы${c ? `, перекрывает карточку «${esc(c.slug)}» (<code>${compactOf(c.agent, c.model, c.effort)}</code>)` : ''}`
         }
-        const own = S.raiseModel !== '' ? `<code>${esc(S.raiseModel)}</code>` : 'модель агента по умолчанию'
-        const overridden = card ? ` — выбор в форме перекрывает карточку «${esc(card.slug)}» (<code>${coordinatorCardLine(card)}</code>)` : ''
-        return `координатор: <code>${esc(S.agent)}</code> · ${own}${overridden}`
+        if (plan.source === 'card') return `${head} — по карточке «${esc(plan.card.slug)}»`
+        return `${head} — карточки координатора нет, агент по умолчанию из настроек`
+      }
+      const pickRow = (act, on, text, title) =>
+        `<div class="ctxrow${on ? ' on' : ''}" data-act="${act}"${title ? ` title="${esc(title)}"` : ''}><span class="cb">${on ? '●' : '○'}</span> ${text}</div>`
+      /** Список уровней: «по умолчанию агента» + уровни агента (+ текущее значение, если его в списке нет). */
+      const effortRows = (current, act, agent, model) => {
+        const levels = effortOptions(agent, model).levels
+        const all = current !== '' && !levels.includes(current) ? [current, ...levels] : levels
+        return pickRow(`${act}:`, current === '', 'по умолчанию агента') + all.map((l) => pickRow(`${act}:${esc(l)}`, current === l, esc(l))).join('')
+      }
+      /** Поле «погружение» формы: уровни доступны, только когда в форме есть агент и модель. */
+      function effortField() {
+        const byCard = S.agent === ''
+        const noModel = !byCard && S.raiseModel === ''
+        const label = byCard ? 'по карточке' : S.raiseEffort === '' ? 'по умолчанию агента' : S.raiseEffort
+        const rows = byCard
+          ? '<div class="ctxrow" style="cursor:default">координатор по карточке — погружение берётся из неё</div>'
+          : noModel
+            ? '<div class="ctxrow" style="cursor:default">сначала выбери модель: Орка принимает effort только вместе с моделью</div>'
+            : effortRows(S.raiseEffort, 'effort-pick', S.agent, S.raiseModel)
+        return `<div class="f ctxfield" title="Погружение (reasoning effort) координатора. Орка принимает effort только вместе с моделью: «по карточке» — из карточки, без модели из формы — умолчание агента.">
+              <div class="ctxtrigger" data-act="effort-open"${byCard || noModel ? ' style="opacity:.55"' : ''}>погружение — ${esc(label)} ${S.effortOpen ? '▾' : '▸'}</div>
+${S.effortOpen ? `              <div class="ctxlist">${rows}</div>` : ''}
+            </div>`
+      }
+
+      // ---- карточка координатора (правится из формы; файл — .orca/workers/<slug>.yaml проекта) ----
+      /** «✎ карточка» доступна только для шаблона проекта: карточку библиотечного шаблона заводят в проекте. */
+      function cardButton(tpl) {
+        const can = S.tplSource === 'project' && !S.tplFellBack && !!S.project
+        const own = can && !!tpl.coordinator && tpl.coordinator.origin === 'project'
+        const title = !can
+          ? 'Шаблон из библиотеки: карточку координатора заводят в проекте — «↳ в проект»'
+          : own ? 'Править карточку координатора в .orca/workers проекта' : 'В проекте нет своей карточки координатора — завести её'
+        return `<button class="btn ghost mini" data-act="card-edit"${can ? '' : ' disabled style="opacity:.5"'} title="${esc(title)}">✎ карточка</button>`
+      }
+      const cardSlug = (scope, tpl) => (scope === 'general' ? 'coordinator' : `coordinator-${tpl.id}`)
+      const initialCardScope = (tpl) => (tpl.coordinator && tpl.coordinator.slug === 'coordinator' && tpl.coordinator.origin === 'project' ? 'general' : 'flow')
+      const fromCard = (card, scope) =>
+        card
+          ? { scope, agent: card.agent, model: card.model || '', effort: card.effort || '', spec: card.spec || '', swarm: card.swarm || null, fallback: card.fallback || [] }
+          : { scope, agent: S.defaultAgent, model: '', effort: '', spec: '', swarm: null, fallback: [] }
+      /** Черновик карточки. Своя карточка проекта правится на месте, с промптом; если своей нет —
+       *  заводится, взяв агента, модель и погружение из той, что действует сейчас; промпт пустой. */
+      function cardDraft(tpl, scope) {
+        if (scope === 'general') {
+          const general = tpl.coordinatorGeneral || null
+          return general && general.origin === 'project' ? fromCard(general, scope) : { ...fromCard(general || tpl.coordinator || null, scope), spec: '', swarm: null, fallback: [] }
+        }
+        const active = tpl.coordinator || null
+        const own = active && active.slug === cardSlug(scope, tpl) && active.origin === 'project' ? active : null
+        // Без своей карточки берём из действующей только агента, модель и погружение: её промпт,
+        // рой и fallback — не наши (у библиотечной это чужие правила), заводим чистую.
+        return own ? fromCard(own, scope) : { ...fromCard(active, scope), spec: '', swarm: null, fallback: [] }
+      }
+      const cardExists = (tpl, scope) => {
+        const card = scope === 'general' ? tpl.coordinatorGeneral || null : tpl.coordinator || null
+        return !!card && card.slug === cardSlug(scope, tpl) && card.origin === 'project'
+      }
+      /** Редактор карточки координатора: агент, модель, погружение — теми же списками, что и форма;
+       *  промпт — только у своей для флоу (текст общей карточки координатору не отправляется). */
+      function cardEditor(tpl) {
+        const d = S.card
+        if (!d) return ''
+        const slug = cardSlug(d.scope, tpl)
+        const exists = cardExists(tpl, d.scope)
+        const models = (S.models || []).filter((m) => (m.agent || '').toLowerCase() === String(d.agent || '').toLowerCase())
+        const pick = (key, label, rows, off) => `<div class="f ctxfield">
+              <div class="ctxtrigger" data-act="card-${key}-open"${off ? ' style="opacity:.55"' : ''}>${label} ${S.cardList === key ? '▾' : '▸'}</div>
+${S.cardList === key ? `              <div class="ctxlist">${rows}</div>` : ''}
+            </div>`
+        const n = d.spec.trim() === '' ? 0 : d.spec.trim().split('\n').length
+        const prompt = n === 0 ? 'пусто' : `${n} ${plural(n, ['строка', 'строки', 'строк'])}`
+        return `<div class="card" style="margin-top:8px"><h2>Карточка координатора</h2>
+            <div class="tiny muted" style="margin-bottom:6px"><code>.orca/workers/${esc(slug)}.yaml</code> — ${exists ? 'правится' : 'будет создана'}</div>
+            <div class="ctxlist">
+              ${pickRow('card-scope:flow', d.scope === 'flow', `своя для флоу «${esc(tpl.id)}»`)}
+              ${pickRow('card-scope:general', d.scope === 'general', 'общая — для всех флоу без своей', 'Действует для всех флоу проекта без своей карточки')}
+            </div>
+            ${pick('agent', `агент — ${esc(d.agent)}`, agentList().map((a) => pickRow(`card-agent-pick:${esc(a)}`, d.agent === a, esc(a))).join(''))}
+            ${pick('model', `модель${d.model === '' ? ' — по умолчанию агента' : ` — ${esc(modelShown(d.agent, d.model))}`}`, pickRow('card-model-pick:', d.model === '', 'по умолчанию агента') + models.map((m) => pickRow(`card-model-pick:${esc(m.id)}`, d.model === m.id, esc(modelShown(d.agent, m.id)))).join(''))}
+            ${pick('effort', `погружение${d.model === '' || d.effort === '' ? ' — по умолчанию агента' : ` — ${esc(d.effort)}`}${d.model === '' ? ' (нужна модель)' : ''}`, d.model === '' ? '<div class="ctxrow" style="cursor:default">сначала модель: effort едет только вместе с ней</div>' : effortRows(d.effort, 'card-effort-pick', d.agent, d.model), d.model === '')}
+            ${d.scope === 'flow'
+              ? `<div class="f ctxfield"><div class="ctxtrigger" data-act="card-prompt">промпт карточки — ${prompt} ${S.cardPromptOpen ? '▾' : '▸'}</div></div>
+${S.cardPromptOpen ? `            <label class="f"><span>специфика этого флоу — уйдёт координатору блоком «Роль и специфика этого флоу»</span><textarea data-bind="card.spec" rows="8" style="width:100%;box-sizing:border-box;font:11px ui-monospace,monospace">${esc(d.spec)}</textarea></label>` : ''}`
+              : '<div class="tiny muted" style="margin-top:6px">Промпт общей карточки координатору не отправляется — правила координатора зашиты в бриф. Специфику флоу пишут в своей карточке.</div>'}
+            <div class="rowline" style="margin-top:9px"><button class="btn primary" data-act="card-save">Сохранить карточку</button><button class="btn" data-act="card-cancel">Отмена</button></div>
+          </div>`
+      }
+      /** Поля «координатор» формы поднятия: агент, модель, погружение, итог и редактор карточки. */
+      function coordinatorFields(tpl) {
+        return `<div class="f ctxfield" title="Кто ведёт ран. «По карточке» — карточка координатора (агент, модель, погружение). Агент, модель и погружение, выбранные здесь, запускают координатора; модель — ещё и запасная для шагов этого агента без своей модели. Воркеры — по карточкам.">
+              <div class="ctxtrigger" data-act="agent-open">координатор — ${S.agent === '' ? 'по карточке' : esc(S.agent)} ${S.agentOpen ? '▾' : '▸'}</div>
+${S.agentOpen ? `              <div class="ctxlist">
+                ${pickRow('agent-pick:', S.agent === '', `по карточке${tpl.coordinator ? ` — <span class="muted">${compactOf(tpl.coordinator.agent, tpl.coordinator.model, tpl.coordinator.effort)}</span>` : ` — <span class="muted">карточки нет, ${esc(S.defaultAgent)}</span>`}`, 'Агент, модель и погружение координатора — из карточки')}
+                ${agentList().map((a) => pickRow(`agent-pick:${esc(a)}`, S.agent === a, `${esc(a)}${agentName(a) ? ` <span class="muted">· ${esc(agentName(a))}</span>` : ''}`, agentName(a))).join('')}
+              </div>` : ''}
+            </div>
+            <div class="f ctxfield" title="Модель координатора — из каталога выбранного агента. Без выбранного агента модель берётся из карточки координатора.">
+              <div class="ctxtrigger" data-act="model-open"${S.agent === '' ? ' style="opacity:.55"' : ''}>модель${S.raiseModel !== '' ? ` — ${esc(modelShown(S.agent, S.raiseModel))}` : S.agent === '' ? ' — по карточке' : ' — по умолчанию агента'} ${S.modelOpen ? '▾' : '▸'}</div>
+${S.modelOpen ? (S.agent === '' ? `              <div class="ctxlist"><div class="ctxrow" style="cursor:default">сначала выбери агента — у каждого свои модели</div></div>` : `              <div class="ctxlist">
+                ${pickRow('model-pick:', S.raiseModel === '', 'по умолчанию агента')}
+                ${(agentModels() || []).map((m) => pickRow(`model-pick:${esc(m.id)}`, S.raiseModel === m.id, esc(modelShown(S.agent, m.id)))).join('') || '<div class="ctxrow" style="cursor:default">нет данных каталога для агента</div>'}
+              </div>`) : ''}
+            </div>
+            ${effortField()}
+            <div class="tiny muted" style="margin:2px 0 0;display:flex;gap:6px;align-items:flex-start"><span style="flex:1">${coordinatorLine(tpl)}</span>${cardButton(tpl)}</div>
+            ${S.cardOpen ? cardEditor(tpl) : ''}`
       }
       const MODELS_TTL_MS = 30000 // столько живёт ответ models.list в панели; дальше открываем свежий
       async function loadModels() {
@@ -1513,21 +1732,7 @@ ${S.ctxOpen ? `              <div class="ctxlist">
 ${S.ctxCustom
   ? `<label class="f" title="Дополнение к выбранным донорам — файлы/пути/пояснения"><span>контекст — своё указание</span><input data-bind="context" value="${esc(S.context)}" placeholder="openspec/changes/momento-release-backend-prep, .orca/plan.md"/></label>`
   : ''}
-            <div class="f ctxfield" title="Кто ведёт ран. «По карточке» — карточка координатора (agent, model, effort). Агент и модель, выбранные здесь, запускают координатора; модель — ещё и запасная для шагов этого агента без своей модели. Воркеры — по карточкам.">
-              <div class="ctxtrigger" data-act="agent-open">координатор — ${S.agent === '' ? 'по карточке' : esc(S.agent)} ${S.agentOpen ? '▾' : '▸'}</div>
-${S.agentOpen ? `              <div class="ctxlist">
-                <div class="ctxrow${S.agent === '' ? ' on' : ''}" data-act="agent-pick:" title="Агент, модель и effort координатора — из карточки"><span class="cb">${S.agent === '' ? '●' : '○'}</span> по карточке${tpl.coordinator ? ` — <span class="muted">${coordinatorCardLine(tpl.coordinator)}</span>` : ` — <span class="muted">карточки нет, ${esc(S.defaultAgent)}</span>`}</div>
-                ${agentList().map((a) => `<div class="ctxrow${S.agent === a ? ' on' : ''}" data-act="agent-pick:${esc(a)}" title="${esc(agentName(a))}"><span class="cb">${S.agent === a ? '●' : '○'}</span> ${esc(a)}${agentName(a) ? ` <span class="muted">· ${esc(agentName(a))}</span>` : ''}</div>`).join('')}
-              </div>` : ''}
-            </div>
-            <div class="f ctxfield" title="Модель координатора — из каталога выбранного агента. Без выбранного агента модель берётся из карточки координатора.">
-              <div class="ctxtrigger" data-act="model-open"${S.agent === '' ? ' style="opacity:.55"' : ''}>модель${S.raiseModel !== '' ? ` — ${esc(S.raiseModel)}` : S.agent === '' ? ' — по карточке' : ' — по умолчанию агента'} ${S.modelOpen ? '▾' : '▸'}</div>
-${S.modelOpen ? (S.agent === '' ? `              <div class="ctxlist"><div class="ctxrow" style="cursor:default">сначала выбери агента — у каждого свои модели</div></div>` : `              <div class="ctxlist">
-                <div class="ctxrow${S.raiseModel === '' ? ' on' : ''}" data-act="model-pick:"><span class="cb">${S.raiseModel === '' ? '●' : '○'}</span> по умолчанию агента</div>
-                ${(agentModels() || []).map((m) => `<div class="ctxrow${S.raiseModel === m.id ? ' on' : ''}" data-act="model-pick:${esc(m.id)}"><span class="cb">${S.raiseModel === m.id ? '●' : '○'}</span> ${esc(m.label || m.id)}</div>`).join('') || '<div class="ctxrow" style="cursor:default">нет данных каталога для агента</div>'}
-              </div>`) : ''}
-            </div>
-            <div class="tiny muted" style="margin:2px 0 0">${coordinatorLine(tpl)}</div>
+            ${coordinatorFields(tpl)}
             <div class="rowline" style="margin-top:9px; flex-wrap:wrap">
               ${raiseButton(tpl)}
               ${effSource === 'library' ? `<button class="btn" data-act="copy-project">↳ в проект</button>` : `<button class="btn" data-act="copy-library"${libReadOnly ? ' disabled title="Встроенная библиотека только для чтения — задай свой каталог в Настройках"' : ''}>↳ в библиотеку</button>`}

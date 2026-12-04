@@ -124,6 +124,19 @@ components-панелей, не HTML. Анализ картинки модель
   вкладки). Заголовок ненадёжен: Claude Code называет вкладку собой, antigravity оставляет
   «Terminal N». У терминального агента без сессии `orcaSessionId: null`, но письмо
   `send --to run:<id>` его будит (проверено на antigravity).
+- **Погружение при запуске Орка сверяет со встроенным каталогом опций агента, а не с каталогом
+  моделей**: `app.asar.unpacked/out/shared/agent-session/options/catalog-providers/
+  agent-session-option-catalog-<agent>.js`. У antigravity `models: []` + `unknownModelOptions`
+  с effort low/medium/high (default high) → `xhigh` отклоняется даже для gemini-4-neon, хотя
+  `agent-model-catalog.db` его перечисляет. Отказ: `invalid_argument` «Agent antigravity model
+  gemini-4-neon does not support effort xhigh».
+- Запись модели в `agent-model-catalog.db`: `id, label, isDefault, efforts[{value,label}],
+  defaultEffort?, effortsKnown?`, у claude ещё `resolvedModel` (алиас `opus` → `glm-5.4`),
+  `description`, `chatEfforts`.
+- Отказ CLI с `--json` печатается на **stdout** (конверт `{ok:false,error:{code,message}}`),
+  stderr пуст; в `error.message` execFile — вся команда (`bash -c …`, с брифом).
+- antigravity в терминале пишет «You are currently not signed in» → агент падает по работе
+  («failed to construct executor: plan model not specified»), хотя запуск Орку удалось.
 - `orca terminal read --terminal <h> --screen --json` → `result.terminal.tail` (экран);
   `orca agent read` нужен только с id сессии.
 - `orca worktree create` из каталога, которому соответствует несколько воркспейсов, требует

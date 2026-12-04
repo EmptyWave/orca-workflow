@@ -50,6 +50,8 @@ async function spawn(command: string, timeoutMs: number): Promise<string> {
         // text pushes the CLI's error code out of any fixed-size slice.
         const wrapped = new BridgeError(`${String(error.message).slice(0, 260)}${stderr ? ' | ' + tail(stderr, 200) : ''}`, 'cli_error')
         ;(wrapped as BridgeError & { stderr?: string }).stderr = stderr
+        // Orca's CLI prints its JSON refusal (code + message) on stdout; keep it with the error.
+        ;(wrapped as BridgeError & { stdout?: string }).stdout = stdout
         reject(wrapped)
       } else {
         resolve(stdout)

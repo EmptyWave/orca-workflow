@@ -57,15 +57,23 @@ const CARDS: Record<string, string> = {
   committer: 'agent: claude\nspec: COMMIT SPEC\n'
 }
 
-function makeHost(opts: { focus?: string; storage?: Record<string, unknown>; workerRead?: string; inbox?: string; workerList?: string; dispatchTimes?: string; tasks?: string; gates?: string; ready?: string; workspaces?: unknown[]; repoPath?: string; workers?: Record<string, string>; dropWorkers?: string[]; runId?: string | (() => string); runList?: string; coordinators?: string; closedTasks?: string; mailClosesGate?: boolean; sendAnswer?: string; settings?: Record<string, unknown>; library?: { bundled?: boolean; own?: string[] }; projectLacks?: string[]; catalogRows?: string; installedAgents?: string; launchAnswers?: string[]; terminals?: string } = {}) {
+/** Ответ команды мока: строка — stdout; объект с __throw — отказ (как у execFile: stdout, stderr, код выхода). */
+type Canned = string | { __throw: true; stdout: string; stderr: string }
+
+function makeHost(opts: { focus?: string; storage?: Record<string, unknown>; workerRead?: string; inbox?: string; workerList?: string; dispatchTimes?: string; tasks?: string; gates?: string; ready?: string; workspaces?: unknown[]; repoPath?: string; workers?: Record<string, string>; dropWorkers?: string[]; runId?: string | (() => string); runList?: string; coordinators?: string; closedTasks?: string; mailClosesGate?: boolean; sendAnswer?: string; settings?: Record<string, unknown>; library?: { bundled?: boolean; own?: string[] }; projectLacks?: string[]; catalogRows?: string; installedAgents?: string; launchAnswers?: string[]; terminals?: string; launchRefusal?: string } = {}) {
   let created = 0
   let mailSent = false // координатору уже отправили письмо из панели
   const createdWorktrees: string[] = [] // что «создала» команда worktree create в этой сцене
   const LS_DIR = '/Users/tester/orca-plugins/workflow-view/workflows'
-  const canned = (command: string): string => {
+  const canned = (command: string): Canned => {
     const dir = LS_DIR
     // Терминал-помощник для --from создаётся CLI-командой — тоже спавном.
     if (command.includes('orca agent launch')) {
+      // Сцена launchRefusal: Орка отвергает запрос запуска — JSON отказа на stdout, stderr пустой,
+      // код выхода 1 (так вживую: `Command failed: bash -c …` остаётся только в message).
+      if (opts.launchRefusal) {
+        return { __throw: true, stdout: JSON.stringify({ id: 'local', ok: false, error: { code: 'invalid_argument', message: opts.launchRefusal } }, null, 2), stderr: '' }
+      }
       // Ответ запуска — по одному на попытку (сцена launchAnswers); по умолчанию прежняя форма.
       return opts.launchAnswers && opts.launchAnswers.length > 0 ? (opts.launchAnswers.shift() as string) : '{"ok":true,"result":{"terminal":{"handle":"t_coord_session"}}}'
     }
@@ -321,19 +329,26 @@ function makeHost(opts: { focus?: string; storage?: Record<string, unknown>; wor
  *  the node:test child process alive forever otherwise. The spawn seam is swapped for the
  *  canned CLI answers and cleared after the helper-terminal close settles. */
 let spawnedCommands: string[] = []
-let currentCanned: ((command: string) => string) | null = null
+let currentCanned: ((command: string) => Canned) | null = null
 const spawned = (): string[] => spawnedCommands
 
 async function withWorker(
   fn: (worker: Awaited<ReturnType<typeof mountWorker>>, host: MockHost, ensured: string[]) => Promise<void>,
-  opts: { focus?: string; storage?: Record<string, unknown>; workerRead?: string; inbox?: string; workerList?: string; dispatchTimes?: string; workspaces?: unknown[]; repoPath?: string; workers?: Record<string, string>; dropWorkers?: string[]; runId?: string | (() => string); runList?: string; coordinators?: string; closedTasks?: string; mailClosesGate?: boolean; sendAnswer?: string; settings?: Record<string, unknown>; library?: { bundled?: boolean; own?: string[] }; projectLacks?: string[]; catalogRows?: string; installedAgents?: string; launchAnswers?: string[]; terminals?: string } = {}
+  opts: { focus?: string; storage?: Record<string, unknown>; workerRead?: string; inbox?: string; workerList?: string; dispatchTimes?: string; workspaces?: unknown[]; repoPath?: string; workers?: Record<string, string>; dropWorkers?: string[]; runId?: string | (() => string); runList?: string; coordinators?: string; closedTasks?: string; mailClosesGate?: boolean; sendAnswer?: string; settings?: Record<string, unknown>; library?: { bundled?: boolean; own?: string[] }; projectLacks?: string[]; catalogRows?: string; installedAgents?: string; launchAnswers?: string[]; terminals?: string; launchRefusal?: string } = {}
 ): Promise<void> {
   const host = makeHost(opts)
-  const canned = currentCanned as (command: string) => string
+  const canned = currentCanned as (command: string) => Canned
   spawnedCommands = []
   spawnHooks.exec = async (command) => {
     spawnedCommands.push(command)
-    return canned(command)
+    const answer = canned(command)
+    if (typeof answer === 'object' && answer && '__throw' in answer) {
+      const failure = new Error(`Command failed: bash -c ${command}`) as Error & { stdout?: string; stderr?: string }
+      failure.stdout = answer.stdout
+      failure.stderr = answer.stderr
+      throw failure
+    }
+    return answer
   }
   main.coordLaunch.bootWaitMs = 5
   main.coordGate.waitMs = 80
@@ -371,14 +386,14 @@ const INSTALLED_AGENTS = JSON.stringify({ ok: true, result: { agents: [
 test('models.list: сжатые строки каталога (z1:) читаются, агенты — из Орки', () =>
   withWorker(async (worker) => {
     const answer = await worker.request('models.list')
-    assert.deepEqual(answer.agents.map((a) => [a.id, a.name, a.default]), [
-      ['claude', 'Claude', true],
-      ['antigravity', 'Antigravity', false]
-    ], 'агенты — то, что принимает --agent, порядком Орки')
-    assert.deepEqual(answer.models.filter((m) => m.agent === 'antigravity').map((m) => [m.id, m.label]), [
-      ['gemini-4-neon', 'Gemini 4 Neon'],
-      ['claude-opus-5-5', 'claude-opus-5-5']
-    ], 'модели нового агента — из сжатой строки; без label отвечает id')
+    assert.deepEqual(answer.agents.map((a) => [a.id, a.name, a.default, a.efforts]), [
+      ['claude', 'Claude', true, null],
+      ['antigravity', 'Antigravity', false, ['low', 'medium', 'high']]
+    ], 'агенты — то, что принимает --agent, порядком Орки; efforts — уровни запуска, не зависящие от модели')
+    const anti = Object.fromEntries(answer.models.filter((m) => m.agent === 'antigravity').map((m) => [m.id, m]))
+    assert.deepEqual(Object.keys(anti), ['gemini-4-neon', 'gemini-4-carbon', 'gemini-pro-orchestrator-neon'], 'модели нового агента — из сжатой строки')
+    assert.deepEqual(anti['gemini-4-neon'], { id: 'gemini-4-neon', label: 'Gemini 4 Neon', agent: 'antigravity', efforts: ['low', 'high', 'xhigh'], effortsKnown: true, defaultEffort: null, isDefault: true }, 'уровни погружения — какие модель поддерживает')
+    assert.deepEqual([anti['gemini-4-carbon'].efforts, anti['gemini-pro-orchestrator-neon'].effortsKnown, anti['gemini-pro-orchestrator-neon'].efforts], [['low', 'medium', 'high'], false, []], 'у модели без известных уровней effortsKnown: false')
     assert.deepEqual(answer.models.filter((m) => m.agent === 'claude').map((m) => m.id), ['opus'], 'обычные строки по-прежнему читаются')
     const before = spawned().length
     await worker.request('models.list')
@@ -386,7 +401,11 @@ test('models.list: сжатые строки каталога (z1:) читают
   }, {
     catalogRows: [
       '{"agent":"claude","discovered":{"models":[{"id":"opus","label":"Opus"}]}}',
-      z1row({ agent: 'antigravity', discovered: { models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon' }, { id: 'claude-opus-5-5' }] } }),
+      z1row({ agent: 'antigravity', discovered: { models: [
+        { id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: [{ value: 'low', label: 'Low' }, { value: 'high', label: 'High' }, { value: 'xhigh', label: 'Extra' }], isDefault: true },
+        { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon', efforts: [{ value: 'low', label: 'Low' }, { value: 'medium', label: 'Medium' }, { value: 'high', label: 'High' }] },
+        { id: 'gemini-pro-orchestrator-neon', label: 'Orchestrator (Neon)', efforts: [], effortsKnown: false }
+      ] } }),
       'z1:bm90LXpkc3Q=', // не zstd
       'мусор — не json'
     ].join('\n'),
@@ -787,14 +806,15 @@ test('запуск координатора: два голых шелла под
 /** Поднимает демо-ран из библиотеки на заданных карточках (поверх базовых), ждёт окончания job. */
 function raiseDemo(
   fn: (r: { job: any; worker: Awaited<ReturnType<typeof mountWorker>>; host: MockHost }) => Promise<void>,
-  scene: { workers?: Record<string, string>; dropWorkers?: string[]; worktreeName?: string; launchAnswers?: string[]; terminals?: string; agent?: string; raiseModel?: string; settings?: Record<string, unknown> } = {}
+  scene: { workers?: Record<string, string>; dropWorkers?: string[]; worktreeName?: string; launchAnswers?: string[]; terminals?: string; agent?: string; raiseModel?: string; raiseEffort?: string; settings?: Record<string, unknown>; catalogRows?: string; installedAgents?: string; launchRefusal?: string } = {}
 ): Promise<void> {
   return withWorker(async (worker, host) => {
     // agent '' — форма не тронута: координатор по карточке (так шлёт панель с вариантом «по карточке»).
     const { jobId } = await worker.request('template.instantiate', {
       source: 'library', projectPath: null, templateId: 'demo',
       objective: 'цель Y', baseBranch: null, worktreeName: scene.worktreeName ?? 'demo-wt', agent: scene.agent ?? '',
-      raiseModel: scene.raiseModel ?? ''
+      raiseModel: scene.raiseModel ?? '',
+      raiseEffort: scene.raiseEffort ?? ''
     })
     let job = null
     for (let i = 0; i < 60; i++) {
@@ -816,14 +836,17 @@ const GENERAL_COORDINATOR = 'agent: claude\nmodel: opus\neffort: xhigh\nprompt: 
 
 test('coordinatorLaunch: явный выбор в форме сильнее карточки координатора', () => {
   const card = { agent: 'claude', model: 'opus', effort: 'xhigh' }
-  assert.deepEqual(main.coordinatorLaunch(card, '', '', 'codex'), { agent: 'claude', model: 'opus', effort: 'xhigh', source: 'card' }, 'форма не тронута — карточка целиком')
-  assert.deepEqual(main.coordinatorLaunch(card, 'antigravity', 'gemini-4-neon', 'codex'), { agent: 'antigravity', model: 'gemini-4-neon', effort: null, source: 'form' }, 'агент и модель из формы; effort карточки к ним не приделываем')
-  assert.deepEqual(main.coordinatorLaunch(card, 'antigravity', '', 'codex'), { agent: 'antigravity', model: null, effort: null, source: 'form' }, 'агент из формы — модель своя у агента')
-  assert.deepEqual(main.coordinatorLaunch(card, 'claude', '', 'codex'), { agent: 'claude', model: null, effort: null, source: 'form' }, 'явный агент значит «модель агента», даже если агент совпал с карточкой')
-  assert.deepEqual(main.coordinatorLaunch(card, 'claude', 'sonnet', 'codex'), { agent: 'claude', model: 'sonnet', effort: null, source: 'form' }, 'своя модель — без effort карточки')
-  assert.deepEqual(main.coordinatorLaunch(card, 'claude', 'opus', 'codex'), { agent: 'claude', model: 'opus', effort: 'xhigh', source: 'form' }, 'та же пара агент + модель — effort карточки подходит')
-  assert.deepEqual(main.coordinatorLaunch(undefined, '', '', 'codex'), { agent: 'codex', model: null, effort: null, source: 'default' }, 'ни карточки, ни выбора — агент по умолчанию из настроек')
-  assert.deepEqual(main.coordinatorLaunch({ agent: 'codex', model: null, effort: 'high' }, '', '', 'claude'), { agent: 'codex', model: null, effort: null, source: 'card' }, 'effort без модели не едет')
+  assert.deepEqual(main.coordinatorLaunch(card, '', '', '', 'codex'), { agent: 'claude', model: 'opus', effort: 'xhigh', source: 'card' }, 'форма не тронута — карточка целиком')
+  assert.deepEqual(main.coordinatorLaunch(card, 'antigravity', 'gemini-4-neon', '', 'codex'), { agent: 'antigravity', model: 'gemini-4-neon', effort: null, source: 'form' }, 'агент и модель из формы; effort карточки к ним не приделываем')
+  assert.deepEqual(main.coordinatorLaunch(card, 'antigravity', '', '', 'codex'), { agent: 'antigravity', model: null, effort: null, source: 'form' }, 'агент из формы — модель своя у агента')
+  assert.deepEqual(main.coordinatorLaunch(card, 'claude', '', '', 'codex'), { agent: 'claude', model: null, effort: null, source: 'form' }, 'явный агент значит «модель агента», даже если агент совпал с карточкой')
+  assert.deepEqual(main.coordinatorLaunch(card, 'claude', 'sonnet', '', 'codex'), { agent: 'claude', model: 'sonnet', effort: null, source: 'form' }, 'своя модель — без effort карточки')
+  assert.deepEqual(main.coordinatorLaunch(card, 'claude', 'opus', '', 'codex'), { agent: 'claude', model: 'opus', effort: 'xhigh', source: 'form' }, 'та же пара агент + модель — effort карточки подходит')
+  assert.deepEqual(main.coordinatorLaunch(undefined, '', '', '', 'codex'), { agent: 'codex', model: null, effort: null, source: 'default' }, 'ни карточки, ни выбора — агент по умолчанию из настроек')
+  assert.deepEqual(main.coordinatorLaunch({ agent: 'codex', model: null, effort: 'high' }, '', '', '', 'claude'), { agent: 'codex', model: null, effort: null, source: 'card' }, 'effort без модели не едет')
+  assert.deepEqual(main.coordinatorLaunch(card, 'antigravity', 'gemini-4-carbon', 'xhigh', 'codex'), { agent: 'antigravity', model: 'gemini-4-carbon', effort: 'xhigh', source: 'form' }, 'погружение из формы — вместе с моделью из формы')
+  assert.deepEqual(main.coordinatorLaunch(card, 'antigravity', '', 'xhigh', 'codex'), { agent: 'antigravity', model: null, effort: null, source: 'form' }, 'без модели усилий нет: Орка не принимает --effort без --model')
+  assert.deepEqual(main.coordinatorLaunch(card, 'claude', 'opus', 'low', 'codex'), { agent: 'claude', model: 'opus', effort: 'low', source: 'form' }, 'свой effort побеждает карточный даже при той же паре агент + модель')
 })
 
 test('форма сильнее карточки: antigravity + неон в форме — координатор на antigravity, а не claude·opus', () =>
@@ -844,6 +867,74 @@ test('форма сильнее карточки: antigravity + неон в фо
     agent: 'antigravity', raiseModel: 'gemini-4-neon'
   }))
 
+test('погружение из формы уходит в запуск координатора — вместе с моделью из формы', () =>
+  raiseDemo(async ({ host }) => {
+    const launch = spawned().find((c) => c.includes('orca agent launch')) ?? ''
+    assert.ok(launch.includes("--model 'opus' --effort 'xhigh'"), 'модель и погружение из формы')
+    const auto = (host.data().storage['auto.run_2'] ?? {}) as { coordinator?: { effort?: string } }
+    assert.equal(auto.coordinator?.effort, 'xhigh', 'записано, с каким погружением запущен координатор')
+  }, { workers: { coordinator: GENERAL_COORDINATOR }, agent: 'claude', raiseModel: 'opus', raiseEffort: 'xhigh' }))
+
+/** Каталог, где известны уровни погружения (как в Орке ≥ 1.4.287): у carbon нет xhigh. */
+const EFFORT_CATALOG = z1row({ agent: 'antigravity', discovered: { models: [
+  { id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: [{ value: 'low' }, { value: 'high' }, { value: 'xhigh' }] },
+  { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon', efforts: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }] }
+] } })
+
+test('погружение, которого модель не поддерживает, — отказ до создания рана, с доступными уровнями', () =>
+  raiseDemo(async ({ job }) => {
+    assert.equal(job.status, 'failed')
+    assert.ok(String(job.error).includes('Орка не принимает погружение «xhigh» для агента «antigravity» — доступны: low, medium, high'), job.error)
+    assert.equal(spawned().filter((c) => c.includes('run-create')).length, 0, 'рана без водителя не осталось')
+  }, { catalogRows: EFFORT_CATALOG, installedAgents: INSTALLED_AGENTS, agent: 'antigravity', raiseModel: 'gemini-4-carbon', raiseEffort: 'xhigh' }))
+
+test('то же по карточке: карточка с неподдерживаемым погружением останавливает подъём до run-create', () =>
+  raiseDemo(async ({ job }) => {
+    assert.equal(job.status, 'failed')
+    assert.ok(String(job.error).includes('не принимает погружение «xhigh»'), job.error)
+    assert.equal(spawned().filter((c) => c.includes('run-create')).length, 0, 'ран не создан')
+  }, { catalogRows: EFFORT_CATALOG, installedAgents: INSTALLED_AGENTS, workers: { coordinator: 'agent: antigravity\nmodel: gemini-4-carbon\neffort: xhigh\n' } }))
+
+test('каталог моделей приписывает gemini-4-neon xhigh, а Орка при запуске его отклоняет — верим Орке, отказ до run-create', () =>
+  raiseDemo(async ({ job }) => {
+    assert.equal(job.status, 'failed')
+    assert.ok(String(job.error).includes('Орка не принимает погружение «xhigh» для агента «antigravity»'), job.error)
+    assert.equal(spawned().filter((c) => c.includes('run-create')).length, 0, 'ран не создан')
+  }, { catalogRows: EFFORT_CATALOG, installedAgents: INSTALLED_AGENTS, agent: 'antigravity', raiseModel: 'gemini-4-neon', raiseEffort: 'xhigh' }))
+
+test('поддерживаемое погружение уходит в запуск: antigravity + neon + high', () =>
+  raiseDemo(async ({ host }) => {
+    const launch = spawned().find((c) => c.includes('orca agent launch')) ?? ''
+    assert.ok(launch.includes("--model 'gemini-4-neon' --effort 'high'"), 'модель и погружение из формы')
+    const auto = (host.data().storage['auto.run_2'] ?? {}) as { coordinator?: { effort?: string } }
+    assert.equal(auto.coordinator?.effort, 'high')
+  }, { catalogRows: EFFORT_CATALOG, installedAgents: INSTALLED_AGENTS, agent: 'antigravity', raiseModel: 'gemini-4-neon', raiseEffort: 'high' }))
+
+test('Орка отказала в запуске — ран сворачивается, в ошибке её слова без команды с брифом', () =>
+  raiseDemo(async ({ job, worker, host }) => {
+    assert.equal(job.status, 'failed')
+    assert.ok(String(job.error).includes('Орка не запустила координатора: Agent kimi model x does not support effort xhigh.'), job.error)
+    assert.ok(!String(job.error).includes('Ты координатор рана'), 'бриф не тащим в ошибку')
+    assert.ok(spawned().some((c) => c.includes("DELETE FROM runs WHERE id = 'run_2';")), 'записи рана удалены')
+    assert.ok(spawned().some((c) => c.includes('coordinator-brief.run_2.md') && c.includes('rm -f')), 'файл брифа несуществующего рана удалён')
+    assert.equal(host.data().storage['auto.run_2'], undefined, 'мета плагина чиста')
+    const runs = await worker.request('runs.list')
+    assert.equal(runs.runs.some((r) => r.runId === 'run_2'), false, 'рана нет в списке')
+  }, { launchRefusal: 'Agent kimi model x does not support effort xhigh.', agent: 'claude' }))
+
+test('координатор упал не по вине аргументов — ран остаётся, с советом поднять водителя вручную', () =>
+  raiseDemo(async ({ job }) => {
+    assert.equal(job.status, 'done')
+    assert.ok(String(job.error).includes('Ран готов, водитель поднимается вручную'), job.error)
+  }, { launchAnswers: [LAUNCH('term_shell'), LAUNCH('term_shell')], terminals: TERMINALS([{ handle: 'term_shell', title: '' }]) }))
+
+test('агент, не установленный в Орке, — отказ до создания рана со списком доступных', () =>
+  raiseDemo(async ({ job }) => {
+    assert.equal(job.status, 'failed')
+    assert.ok(String(job.error).includes('агент «kimi» не установлен в Орке — доступны: claude, antigravity'), job.error)
+    assert.equal(spawned().filter((c) => c.includes('run-create')).length, 0, 'ран не создан')
+  }, { installedAgents: INSTALLED_AGENTS, agent: 'kimi' }))
+
 test('явный агент без модели — координатор на модели агента по умолчанию, не на карточной', () =>
   raiseDemo(async () => {
     const launch = spawned().find((c) => c.includes('orca agent launch')) ?? ''
@@ -859,7 +950,17 @@ test('нет карточки и выбора — координатор на а
 test('template.list отдаёт карточку координатора шаблона — панель подписывает ею «по карточке»', () =>
   withWorker(async (worker) => {
     const listed = await worker.request('template.list', { source: 'library', projectPath: null })
-    assert.deepEqual(listed.templates.find((t) => t.id === 'demo')?.coordinator, { slug: 'coordinator-demo', agent: 'codex', model: 'gpt-5', effort: 'high' })
+    const card = listed.templates.find((t) => t.id === 'demo')?.coordinator
+    assert.deepEqual({ slug: card?.slug, agent: card?.agent, model: card?.model, effort: card?.effort, origin: card?.origin }, { slug: 'coordinator-demo', agent: 'codex', model: 'gpt-5', effort: 'high', origin: 'library' }, 'активная карточка — своя для флоу, с происхождением')
+    assert.equal(listed.templates.find((t) => t.id === 'demo')?.coordinatorGeneral?.slug, 'coordinator', 'общая карточка — отдельным полем')
+  }, { workers: { coordinator: GENERAL_COORDINATOR, 'coordinator-demo': 'agent: codex\nmodel: gpt-5\neffort: high\n' } }))
+
+test('workers.save пишет цепочку fallback — переписанная из панели карточка её не теряет', () =>
+  withWorker(async (worker) => {
+    await worker.request('workers.save', { projectPath: '/Users/tester/PhpstormProjects/biz.erp', slug: 'coordinator-research', agent: 'antigravity', model: 'gemini-4-neon', effort: 'xhigh', spec: 'ROLE', fallback: ['codex', 'kimi'] })
+    const write = spawned().find((c) => c.includes('.orca/workers/coordinator-research.yaml')) ?? ''
+    const yaml = new TextDecoder().decode(Uint8Array.from(atob((write.match(/echo '([A-Za-z0-9+/=]+)'/) || [])[1] ?? ''), (c) => c.charCodeAt(0)))
+    assert.ok(yaml.includes('agent: antigravity\nmodel: gemini-4-neon\neffort: xhigh\nfallback: [codex, kimi]\nprompt: |\n  ROLE\n'), yaml)
   }, { workers: { coordinator: GENERAL_COORDINATOR, 'coordinator-demo': 'agent: codex\nmodel: gpt-5\neffort: high\n' } }))
 
 /** Команды записи брифа рана. Фильтр — по форме команды, а не по одному имени файла: путь к брифу

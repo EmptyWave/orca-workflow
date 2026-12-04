@@ -118,8 +118,17 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
     claude: ['low', 'medium', 'high', 'xhigh', 'max'],
     codex: ['minimal', 'low', 'medium', 'high']
   }
-  const effortsFor = (agent: string | null | undefined): string[] => {
+  /** Уровни погружения: какие модель действительно поддерживает, знает каталог Орки (у каждой
+   *  модели свой список; с чужим Орка отказывает в запуске). Нет модели или каталог её не знает —
+   *  запасной список по агенту. */
+  const effortsFor = (agent: string | null | undefined, model?: string | null): string[] => {
     const a = (agent ?? '').toLowerCase()
+    // Правило агента (уровни не зависят от модели: у antigravity Орка принимает только low/medium/high) —
+    // сильнее каталога моделей: тот приписывает gemini-4-neon xhigh, а запуск с ним Орка отклоняет.
+    const agentRule = agentEfforts[a]
+    if (agentRule && agentRule.length > 0) return agentRule
+    const known = model ? catalogEfforts.find((e) => e.agent === a && e.id === model) : undefined
+    if (known && known.known && known.efforts.length > 0) return known.efforts
     if (a.startsWith('claude')) return EFFORTS.claude
     if (a.startsWith('codex')) return EFFORTS.codex
     return ['low', 'medium', 'high']
@@ -130,6 +139,10 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
   let specialists: Sp[] = []
   /** Модели из каталога Орки (что реально резолвит прокси) — подсказки выпадашек model. */
   let catalogModels: string[] = []
+  /** Уровни погружения по агенту + модели из каталога Орки. */
+  let catalogEfforts: Array<{ agent: string; id: string; efforts: string[]; known: boolean }> = []
+  /** Уровни запуска агента, когда они не зависят от модели (приходит с агентом из Орки). */
+  let agentEfforts: Record<string, string[]> = {}
   const modelOptions = (): string[] => [...new Set([...catalogModels, ...specialists.map((sp) => sp.model).filter((m): m is string => Boolean(m))])]
   /** Агенты, что принимает `--agent` (`orca agent installed`) — подсказки полей агента и fallback.
    *  Списка имён в коде быть не должно: новый агент (antigravity) появлялся в Орке, а в полях — нет. */
@@ -142,8 +155,17 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
   }
   async function loadCatalogModels(): Promise<void> {
     try {
-      const answer = await request('models.list', undefined, 15000) as { models?: Array<{ id?: string }>; agents?: Array<{ id?: string }> }
+      const answer = await request('models.list', undefined, 15000) as {
+        models?: Array<{ id?: string; agent?: string; efforts?: string[]; effortsKnown?: boolean }>
+        agents?: Array<{ id?: string; efforts?: string[] | null }>
+      }
       catalogModels = (answer.models ?? []).map((m) => m.id ?? '').filter((x) => x !== '')
+      catalogEfforts = (answer.models ?? [])
+        .filter((m) => (m.id ?? '') !== '')
+        .map((m) => ({ agent: (m.agent ?? '').toLowerCase(), id: m.id as string, efforts: m.efforts ?? [], known: m.effortsKnown === true }))
+      agentEfforts = Object.fromEntries(
+        (answer.agents ?? []).filter((a) => Array.isArray(a.efforts) && a.efforts.length > 0).map((a) => [String(a.id ?? '').toLowerCase(), a.efforts as string[]])
+      )
       installedAgents = (answer.agents ?? []).map((a) => a.id ?? '').filter((x) => x !== '')
     } catch {
       catalogModels = []
@@ -289,13 +311,58 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
       panel.append(note)
       return
     }
-    for (const sp of specialists) {
+    // Карточки координатора — отдельной секцией наверху: шаги их не ссылаются, и в общем списке
+    // они не отличимы от воркеров. Активная для открытого шаблона — coordinator-<id>, без неё — общая.
+    const isCoordinator = (slug: string): boolean => slug === 'coordinator' || slug.startsWith('coordinator-')
+    const flowCard = `coordinator-${graph.id}`
+    const activeCard = specialists.some((sp) => sp.slug === flowCard) ? flowCard : 'coordinator'
+    const coordinatorBadge = (slug: string): string => {
+      if (slug === activeCard) return slug === flowCard ? 'координатор этого флоу' : 'общий — ведёт этот флоу, своей нет'
+      return slug === 'coordinator' ? 'общий — для флоу без своей' : `координатор флоу «${slug.slice('coordinator-'.length)}»`
+    }
+    const subhead = (text: string, hint?: string): void => {
+      const h = document.createElement('div')
+      h.className = 'wfv-hint'
+      h.style.cssText = 'margin:10px 0 4px;font-weight:600;color:var(--orca-foreground)'
+      h.textContent = text
+      panel.append(h)
+      if (hint) {
+        const n = document.createElement('div')
+        n.className = 'wfv-hint'
+        n.style.lineHeight = '1.5'
+        n.textContent = hint
+        panel.append(n)
+      }
+    }
+    // Стабильная сортировка: карточки координатора вперёд, активная — первая; порядок воркеров как был.
+    const sorted = [...specialists].sort(
+      (a, b) => Number(isCoordinator(b.slug)) - Number(isCoordinator(a.slug)) || Number(b.slug === activeCard) - Number(a.slug === activeCard)
+    )
+    let seenWorker = false
+    let seenCoordinator = false
+    for (const sp of sorted) {
+      if (isCoordinator(sp.slug) && !seenCoordinator) {
+        seenCoordinator = true
+        subhead('Координатор', 'Ведёт ран. По умолчанию действует карточка: агент, модель и effort из неё; агент и модель, выбранные в форме «Поднять Run», её перекрывают.')
+      }
+      if (!isCoordinator(sp.slug) && !seenWorker) {
+        seenWorker = true
+        subhead('Воркеры шагов')
+      }
       const row = document.createElement('div')
       row.className = 'sp-row'
       const info = document.createElement('span')
       info.className = 'grow'
-      info.textContent = `${sp.slug} — ${sp.agent}${sp.model ? ' · ' + sp.model : ''}`
+      info.textContent = `${sp.slug} — ${sp.agent}${sp.model ? ' · ' + sp.model : ''}${sp.effort ? ' · ' + sp.effort : ''}`
       info.title = sp.spec ?? ''
+      if (isCoordinator(sp.slug)) {
+        const tag = document.createElement('span')
+        tag.className = 'wfv-hint'
+        tag.style.cssText = 'flex:none;border:1px solid var(--orca-border);border-radius:999px;padding:0 7px;white-space:nowrap'
+        if (sp.slug === activeCard) tag.style.cssText += ';border-color:var(--orca-accent);color:var(--orca-accent)'
+        tag.textContent = coordinatorBadge(sp.slug)
+        row.append(tag)
+      }
       // Клик по пункту разворачивает/сворачивает его форму (карандаш — то же самое)
       const toggleRowForm = (): void => {
         if (inlineForm && row.nextElementSibling === inlineForm) {
@@ -347,6 +414,22 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
       row.append(info, edit, rm)
       panel.append(row)
     }
+    if (!seenCoordinator) {
+      // Без карточки ран ведёт агент по умолчанию из настроек — предлагаем завести свою для этого флоу.
+      subhead('Координатор', 'Ведёт ран. Без карточки — агент по умолчанию из настроек плагина, если в форме «Поднять Run» не выбран другой.')
+      const create = document.createElement('button')
+      create.textContent = `+ Карточка координатора для «${graph.id}»`
+      create.style.margin = '2px 0 0'
+      create.addEventListener('click', () => {
+        closeInlineForm()
+        const f = buildWorkerForm('new', flowCard)
+        f.classList.add('sp-form')
+        create.after(f)
+        inlineForm = f
+      })
+      panel.append(create)
+    }
+    if (!seenWorker) subhead('Воркеры шагов')
     const add = document.createElement('button')
     add.textContent = '+ Новый воркер'
     add.style.marginTop = '8px'
@@ -379,7 +462,7 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
   }
 
   /** Форма карточки воркера: открывается под строкой списка, сохранение/отмена её убирают. */
-  function buildWorkerForm(editing: Sp | 'new'): HTMLElement {
+  function buildWorkerForm(editing: Sp | 'new', presetSlug = ''): HTMLElement {
     // the create/edit form
     const form = document.createElement('div')
     const input = (label: string, value: string): HTMLInputElement => {
@@ -390,7 +473,7 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
       form.append(l, el)
       return el
     }
-    const slugEl = input('slug (имя файла)', editing === 'new' ? '' : editing.slug)
+    const slugEl = input('slug (имя файла)', editing === 'new' ? presetSlug : editing.slug)
     slugEl.disabled = editing !== 'new' // the slug names the file; renaming would orphan references
     // Агент — комбо с подсказками из Орки: список не зашит в плагин.
     const agentWrap = comboField('агент — то, что принимает --agent (подсказки — агенты Орки)', editing === 'new' ? 'claude' : editing.agent, agentOptions, () => undefined)
@@ -410,7 +493,7 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
     const modelWrap = comboField('модель (опц.) — из каталога Орки', editing === 'new' || !editing ? '' : editing.model ?? '', modelOptions, () => undefined)
     const modelEl = modelWrap.querySelector('input') as HTMLInputElement
     form.append(modelWrap)
-    const effortWrap = comboField('effort (опц.)', editing === 'new' || !editing ? '' : editing.effort ?? '', () => effortsFor(agentEl.value), () => undefined)
+    const effortWrap = comboField('effort (опц.)', editing === 'new' || !editing ? '' : editing.effort ?? '', () => effortsFor(agentEl.value, modelEl.value), () => undefined)
     const effortEl = effortWrap.querySelector('input') as HTMLInputElement
     form.append(effortWrap)
     const swarmL = document.createElement('label')
@@ -1043,7 +1126,7 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
     void loadCatalogModels()
     inspector.append(comboField('Модель (опц.) — каталог', step.model ?? '', modelOptions, (v) => { step.model = v.trim() === '' ? null : v.trim(); push() }, sc && !step.model && sc.model ? sc.model : ''))
     const stepSpecialistForEffort = specialists.find((sp) => sp.slug === step.specialist)
-    inspector.append(comboField('Effort (только с моделью)', step.effort ?? '', () => effortsFor(step.agent ?? stepSpecialistForEffort?.agent), (v) => { step.effort = v.trim() === '' ? null : v.trim(); push() }, sc && !step.effort && sc.effort ? sc.effort : ''))
+    inspector.append(comboField('Effort (только с моделью)', step.effort ?? '', () => effortsFor(step.agent ?? stepSpecialistForEffort?.agent, step.model ?? (sc && !step.model && sc.model ? sc.model : null)), (v) => { step.effort = v.trim() === '' ? null : v.trim(); push() }, sc && !step.effort && sc.effort ? sc.effort : ''))
     inspector.append(comboField('Fallback — агенты при провале (через запятую вводится вручную)', step.fallback.join(', '), agentOptions, (v) => {
       step.fallback = v.split(',').map((a) => a.trim()).filter(Boolean)
       push()

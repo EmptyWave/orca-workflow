@@ -2,7 +2,7 @@
 // template materialization. Runs for as long as the plugin is enabled (it owns a status
 // bar item), polls a light refresh, and pushes 'state.changed' to open panels.
 import { Bridge, BridgeError, causeOf, expandHome, realPath, shellPath, sleep, tail } from './bridge'
-import type { WfGate, WfJob, WfRun, WfSnapshot, WfSpecialist, WfStep, WfTask, WfTemplate, WfWorker } from './protocol'
+import type { WfCoordinatorCard, WfGate, WfJob, WfRun, WfSnapshot, WfSpecialist, WfStep, WfTask, WfTemplate, WfWorker } from './protocol'
 import { applyPlaceholders, materialize, parseTemplate, rechecksDue, topoUnits } from './workflow'
 import { parseYaml, type YamlValue } from './yaml'
 import { homedir } from 'node:os'
@@ -72,13 +72,64 @@ export type CoordinatorLaunch = {
 /** Кем запускать координатора. `formAgent` пуст — «по карточке»: карточка целиком (агент,
  *  модель, effort). Агент выбран в форме — это решение человека здесь и сейчас, оно сильнее
  *  карточки; модель и effort карточки к другому агенту не приделываем: модель — из формы или
- *  своя у агента по умолчанию, effort карточки идёт только с её же агентом и моделью.
+ *  своя у агента по умолчанию.
+ *  Effort едет только вместе с моделью (так требует Орка: `--effort` без `--model` отказ):
+ *  своя модель из формы — effort из формы, иначе умолчание агента; карточная пара агент +
+ *  модель — effort карточки, если формой не задан свой. Без модели усилий нет.
  *  До этого карточка перекрывала форму: выбранный в форме antigravity уходил лишь в шаги,
  *  а координатор поднимался по карточке (claude · opus). */
+/** Отказ Орки в выводе команды. CLI с `--json` печатает конверт `{ ok: false, error: { code,
+ *  message } }` на stdout (stderr пуст), а без него остаётся только «Command failed: bash -c …»
+ *  со всей командой — у запуска координатора там целый бриф. Достаём код и текст Орки. */
+export function orcaRefusal(error: unknown): { code: string; message: string } | null {
+  const held = error as { stdout?: unknown; stderr?: unknown } | null
+  const output = [held?.stdout, held?.stderr].filter((part): part is string => typeof part === 'string').join('\n')
+  for (let i = output.length - 1; i >= 0; i--) {
+    if (output[i] !== '{') continue
+    try {
+      const doc = JSON.parse(output.slice(i)) as { ok?: unknown; code?: unknown; message?: unknown; error?: { code?: unknown; message?: unknown } }
+      const code = doc.error?.code ?? doc.code
+      const message = doc.error?.message ?? doc.message
+      if (doc.ok === false && typeof code === 'string' && typeof message === 'string') return { code, message }
+    } catch {
+      // не JSON с этой скобки — смотрим предыдущую
+    }
+  }
+  return null
+}
+
+/** Модель из каталога Орки. `label` — имя, каким его видит Орка (алиас `opus` → «glm-5.4»);
+ *  `efforts` — уровни погружения, которые модель поддерживает, `effortsKnown` — каталог их знает
+ *  (у модели без рассуждений списка нет); `defaultEffort` — умолчание агента для этой модели. */
+export type CatalogModel = {
+  id: string
+  label: string
+  agent: string
+  efforts: string[]
+  effortsKnown: boolean
+  defaultEffort: string | null
+  isDefault: boolean
+}
+
+/** Уровни погружения, которые Орка ПРИНИМАЕТ ПРИ ЗАПУСКЕ (`orca agent launch --effort`). Орка
+ *  сверяет их не с каталогом моделей, а со своим встроенным каталогом опций агента; у antigravity
+ *  он от модели не зависит: low / medium / high (умолчание high). xhigh, который каталог моделей
+ *  приписывает gemini-4-neon, Орка отклоняет: «Agent antigravity model gemini-4-neon does not
+ *  support effort xhigh». У остальных агентов верим каталогу моделей (у claude он совпадает с меню
+ *  Орки); ни того, ни другого — уровень не проверяем. */
+const AGENT_EFFORTS: Record<string, string[]> = { antigravity: ['low', 'medium', 'high'] }
+function launchEfforts(agent: string, model: string | null, catalog: CatalogModel[]): { levels: string[]; known: boolean } {
+  const fixed = AGENT_EFFORTS[agent]
+  if (fixed) return { levels: fixed, known: true }
+  const entry = model ? catalog.find((m) => m.agent === agent && m.id === model) : undefined
+  return entry && entry.effortsKnown ? { levels: entry.efforts, known: true } : { levels: [], known: false }
+}
+
 export function coordinatorLaunch(
   card: CoordinatorCardLike,
   formAgent: string,
   formModel: string,
+  formEffort: string,
   fallbackAgent: string
 ): CoordinatorLaunch {
   const cardAgent = card?.agent ?? null
@@ -86,7 +137,7 @@ export function coordinatorLaunch(
   const cardEffort = cardModel ? card?.effort ?? null : null
   const agent = formAgent !== '' ? formAgent : cardAgent ?? fallbackAgent
   const model = formModel !== '' ? formModel : formAgent === '' ? cardModel : null
-  const effort = agent === cardAgent && model === cardModel ? cardEffort : null
+  const effort = !model ? null : formEffort !== '' ? formEffort : agent === cardAgent && model === cardModel ? cardEffort : null
   return { agent, model, effort, source: formAgent !== '' ? 'form' : cardAgent ? 'card' : 'default' }
 }
 
@@ -994,6 +1045,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     return specialists.find((sp) => sp.slug === `coordinator-${templateId}`) ?? specialists.find((sp) => sp.slug === 'coordinator')
   }
 
+  /** Карточка координатора как её видит панель: кто ведёт и содержимое карточки — чтобы править
+   *  её из формы поднятия рана без потери (промпт, рой, fallback пишутся обратно). */
+  const coordinatorCard = (card: WfSpecialist | undefined): WfCoordinatorCard | null =>
+    card
+      ? { slug: card.slug, agent: card.agent, model: card.model, effort: card.effort, origin: card.origin, spec: card.spec, swarm: card.swarm, fallback: card.fallback }
+      : null
+
   /** Специализированная карточка (`coordinator-<id>`) вкладывается в бриф целиком: это роль и
    *  правила именно этого флоу, которых в универсальном брифе нет. Общая карточка не
    *  вкладывается: её правила уже живут в брифе, а два списка с расхождениями хуже одного;
@@ -1344,7 +1402,8 @@ export default function activate(orca: OrcaWorkerApi): void {
           steps: parsed.steps,
           error: null,
           missingWorkers: [],
-          coordinator: null
+          coordinator: null,
+          coordinatorGeneral: null
         })
         for (const step of parsed.steps) if (parsed.specFiles[step.id]) specFiles[parsed.specFiles[step.id] as string] = null
       } catch (error) {
@@ -1357,7 +1416,8 @@ export default function activate(orca: OrcaWorkerApi): void {
           steps: [],
           error: message(error),
           missingWorkers: [],
-          coordinator: null
+          coordinator: null,
+          coordinatorGeneral: null
         })
       }
     }
@@ -1375,10 +1435,9 @@ export default function activate(orca: OrcaWorkerApi): void {
         .map((st) => st.specialist as string)
       template.missingWorkers = [...new Set(missing)]
       // Карточка координатора шаблона (агент, модель, effort) — панель подписывает ею «по карточке».
-      const coord = coordinatorFor(template.id, specialists)
-      template.coordinator = coord
-        ? { slug: coord.slug, agent: coord.agent, model: coord.model, effort: coord.effort }
-        : null
+      template.coordinator = coordinatorCard(coordinatorFor(template.id, specialists))
+      // Общая карточка — отдельным полем: в форме на неё можно переключиться, не потеряв её промпт.
+      template.coordinatorGeneral = coordinatorCard(specialists.find((sp) => sp.slug === 'coordinator'))
       // Проектный шаблон: воркеры, у которых нет карточки в проекте, работают библиотечной —
       // панель называет их, чтобы подмена не была тайной.
       const originOf = new Map(specialists.map((sp) => [sp.slug, sp.origin]))
@@ -1578,9 +1637,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     /** Модель из формы: координатору — если агент выбран в форме; шагам ТОГО ЖЕ агента без своей
      *  модели — как запасная (id моделей у агентов разные). */
     raiseModel?: string | null
+    /** Погружение координатора из формы — только вместе с моделью из формы. */
+    raiseEffort?: string | null
   }): Promise<string> {
     const formAgent = (input.agent ?? '').trim()
     const formModel = (input.raiseModel ?? '').trim()
+    const formEffort = (input.raiseEffort ?? '').trim()
     // Адрес от панели мог быть закэширован ещё до переезда (через симлинк): дальше он идёт
     // в селекторы Орки, которые симлинки не разрешают, — приводим к настоящему сразу.
     if (input.projectPath) input.projectPath = realPath(input.projectPath)
@@ -1644,8 +1706,10 @@ export default function activate(orca: OrcaWorkerApi): void {
           coordinator,
           formAgent,
           formModel,
+          formEffort,
           typeof storedAgent === 'string' && storedAgent.trim() !== '' ? storedAgent.trim() : 'claude'
         )
+        await assertLaunchable(launch)
         if (template.missingWorkers.length > 0) {
           throw new BridgeError(
             `нет карточек воркеров: ${template.missingWorkers.join(', ')} — создай их в .orca/workers или через кнопку «Воркеры» в редакторе`,
@@ -1939,8 +2003,17 @@ export default function activate(orca: OrcaWorkerApi): void {
           job.step = 'coordinator'
           await saveJob(job, run.runId)
         } catch (error) {
+          const refusal = orcaRefusal(error)
+          if (refusal?.code === 'invalid_argument') {
+            // Орка отвергла сам запрос запуска (агент, модель, погружение): ручным запуском это не
+            // обходится, и ран с задачами остался бы без водителя навсегда — сворачиваем его.
+            // Файл брифа этого рана — тоже: в ворктри не должен лежать бриф несуществующего рана.
+            if (runWorktreePath) await bridge.run(`rm -f ${shellPath(`${runWorktreePath}/${briefRelPath(run.runId)}`)}`).catch(() => undefined)
+            await purgeRun(run.runId).catch(() => undefined)
+            throw new BridgeError(`Орка не запустила координатора: ${refusal.message}`, 'cli_error')
+          }
           // The run exists and tasks are materialized; a failed launch leaves it to the panel.
-          job.error = `координатор не поднялся: ${causeOf(error)}. Ран готов, водитель поднимается вручную: открой ${launch.agent} в ворктри рана и дай ему две команды — (1) orca orchestration run-use --id ${run.runId} --json  (2) прочитай ${briefRelPath(run.runId)} и веди флоу по нему`
+          job.error = `координатор не поднялся: ${refusal?.message ?? causeOf(error)}. Ран готов, водитель поднимается вручную: открой ${launch.agent} в ворктри рана и дай ему две команды — (1) orca orchestration run-use --id ${run.runId} --json  (2) прочитай ${briefRelPath(run.runId)} и веди флоу по нему`
           await saveJob(job, run.runId)
         }
         job.step = 'done'
@@ -2737,7 +2810,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { workers: await loadSpecialists(projectPath, true) }
   })
 
-  orca.panels.handle('workers.save', async ({ projectPath, slug, agent, model, effort, swarm, spec }) => {
+  orca.panels.handle('workers.save', async ({ projectPath, slug, agent, model, effort, swarm, spec, fallback }) => {
     if (projectPath) bridge.pin(projectPath)
     everUsed = true
     const clean = slug.trim().replace(/[^a-z0-9-]/g, '-')
@@ -2750,6 +2823,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       swarm && swarm.enable === true
         ? ['swarm:', '  enable: true', typeof swarm.limit === 'number' && swarm.limit > 0 ? `  limit: ${Math.floor(swarm.limit)}` : null].filter((x): x is string => x !== null).join('\n')
         : null,
+      // Цепочка фейловера: карточку, переписанную из панели, не оголяем (менеджер воркеров её не знает).
+      Array.isArray(fallback) && fallback.length > 0 ? `fallback: [${fallback.map((x) => String(x).trim()).filter(Boolean).join(', ')}]` : null,
       spec.trim() !== '' ? `prompt: |\n${spec.replace(/\n$/, '').split('\n').map((l) => '  ' + l).join('\n')}` : null
     ].filter((x): x is string => x !== null).join('\n') + '\n'
     await bridge.run(
@@ -2997,8 +3072,9 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   // ---- агенты и модели -------------------------------------------------------------------------
 
-  type CatalogModel = { id: string; label: string; agent: string }
-  type InstalledAgent = { id: string; name: string; default: boolean }
+  /** `efforts` — уровни погружения при запуске, когда они у агента не зависят от модели
+   *  (см. AGENT_EFFORTS); null — смотреть уровни модели в каталоге. */
+  type InstalledAgent = { id: string; name: string; default: boolean; efforts: string[] | null }
   /** Строка каталога моделей Орки (`agent-model-catalog.db`). Свежие записи (Orca ≥ 1.4.287)
    *  лежат сжатыми — `z1:` + zstd в base64, — старые обычным JSON. Неразборчивая строка
    *  пропускается: список моделей не должен падать из-за формата чужой базы. */
@@ -3028,10 +3104,41 @@ export default function activate(orca: OrcaWorkerApi): void {
       const doc = catalogDoc(chunk.trim())
       if (!doc || typeof doc.agent !== 'string') continue
       for (const m of asArray<Record<string, unknown>>(doc.discovered?.models)) {
-        if (typeof m.id === 'string') models.push({ id: m.id, label: typeof m.label === 'string' ? m.label : m.id, agent: doc.agent })
+        if (typeof m.id !== 'string') continue
+        const efforts = asArray<Record<string, unknown>>(m.efforts)
+          .map((e) => (typeof e.value === 'string' ? e.value.trim() : ''))
+          .filter((x) => x !== '')
+        models.push({
+          id: m.id,
+          label: typeof m.label === 'string' && m.label.trim() !== '' ? m.label.trim() : m.id,
+          agent: doc.agent,
+          efforts,
+          effortsKnown: m.effortsKnown !== false && efforts.length > 0,
+          defaultEffort: typeof m.defaultEffort === 'string' && m.defaultEffort.trim() !== '' ? m.defaultEffort.trim() : null,
+          isDefault: m.isDefault === true
+        })
       }
     }
     return models
+  }
+
+  /** Проверка конфигурации запуска координатора ДО run-create: отказ Орки на launch после
+   *  создания рана оставлял бы ран с задачами без водителя. Агент должен быть установлен
+   *  (`orca agent installed`), погружение — в списке уровней модели (у модели их может не быть:
+   *  «Agent antigravity model gemini-4-carbon does not support effort xhigh»). */
+  async function assertLaunchable(launch: CoordinatorLaunch): Promise<void> {
+    const [models, agents] = await Promise.all([modelCatalog(), installedAgents()])
+    const installed = agents.map((a) => a.id)
+    if (installed.length > 0 && !installed.includes(launch.agent)) {
+      throw new BridgeError(`агент «${launch.agent}» не установлен в Орке — доступны: ${installed.join(', ')}`, 'cli_error')
+    }
+    if (launch.model && launch.effort) {
+      const allowed = launchEfforts(launch.agent, launch.model, models)
+      if (allowed.known && !allowed.levels.includes(launch.effort)) {
+        const scope = AGENT_EFFORTS[launch.agent] ? `агента «${launch.agent}»` : `модели «${launch.model}» агента «${launch.agent}»`
+        throw new BridgeError(`Орка не принимает погружение «${launch.effort}» для ${scope} — доступны: ${allowed.levels.join(', ')}`, 'cli_error')
+      }
+    }
   }
 
   /** Агенты, которые Орка умеет запускать (`orca agent installed`: то, что принимает
@@ -3045,7 +3152,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         .filter((a) => typeof a.id === 'string' && a.id.trim() !== '')
         .map((a) => {
           const id = (a.id as string).trim()
-          return { id, name: typeof a.name === 'string' && a.name.trim() !== '' ? a.name.trim() : id, default: a.default === true }
+          return { id, name: typeof a.name === 'string' && a.name.trim() !== '' ? a.name.trim() : id, default: a.default === true, efforts: AGENT_EFFORTS[id] ?? null }
         })
     } catch {
       return []
@@ -3064,8 +3171,34 @@ export default function activate(orca: OrcaWorkerApi): void {
     return agentsCache
   })
 
-  /** The engine has no run-delete command; the records live in the runtime's sqlite db
-   *  (its schema carries DELETE triggers). One run at a time, never one with live workers. */
+  /** Удаляет ран из движка и мета плагина. Движок не даёт команды удаления: записи лежат в
+   *  sqlite рантайма (его схема несёт DELETE-триггеры) — одной транзакцией. */
+  async function purgeRun(id: string): Promise<void> {
+    const db = `${homedir()}/Library/Application Support/orca/orchestration.db`
+    const key = id.replace(/'/g, '')
+    await bridge.run(
+      [
+        `sqlite3 ${shellQuote(db)} <<'SQL'`,
+        'BEGIN;',
+        `DELETE FROM messages WHERE run_id = '${key}';`,
+        `DELETE FROM deliveries WHERE run_id = '${key}';`,
+        `DELETE FROM worker_dispatches WHERE dispatch_id IN (SELECT dispatch_id FROM dispatch_contexts WHERE run_id = '${key}');`,
+        `DELETE FROM dispatch_contexts WHERE run_id = '${key}';`,
+        `DELETE FROM tasks WHERE run_id = '${key}';`,
+        `DELETE FROM decision_gates WHERE run_id = '${key}';`,
+        `DELETE FROM runs WHERE id = '${key}';`,
+        'COMMIT;',
+        'SQL'
+      ].join('\n')
+    )
+    for (const meta of ['runmeta', 'auto', 'agents', 'skipped']) await orca.storage.delete(`${meta}.${id}`).catch(() => undefined)
+    // удалили ран, за которым следил цикл опроса — отвязываем, чтобы в кэш
+    // не писалась пустая оболочка удалённого (панель перепривяжется сама)
+    if ((await orca.storage.get('html.runId').catch(() => null)) === id) {
+      await orca.storage.delete('html.runId').catch(() => undefined)
+    }
+  }
+
   orca.panels.handle('run.delete', async ({ runId }) => {
     everUsed = true
     const id = String(runId ?? '').trim()
@@ -3075,30 +3208,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       `sqlite3 ${shellQuote(db)} "SELECT COUNT(*) FROM worker_dispatches wd JOIN dispatch_contexts dc ON wd.dispatch_id = dc.id WHERE dc.run_id = '${id.replace(/'/g, '')}' AND wd.state IN ('starting','ready');"`
     )
     if (Number(live.trim()) > 0) throw new BridgeError('у рана есть работающие воркеры — сначала останови их', 'cli_error')
-    await bridge.run(
-      [
-        `sqlite3 ${shellQuote(db)} <<'SQL'`,
-        'BEGIN;',
-        `DELETE FROM messages WHERE run_id = '${id}';`,
-        `DELETE FROM deliveries WHERE run_id = '${id}';`,
-        `DELETE FROM worker_dispatches WHERE dispatch_id IN (SELECT dispatch_id FROM dispatch_contexts WHERE run_id = '${id}');`,
-        `DELETE FROM dispatch_contexts WHERE run_id = '${id}';`,
-        `DELETE FROM tasks WHERE run_id = '${id}';`,
-        `DELETE FROM decision_gates WHERE run_id = '${id}';`,
-        `DELETE FROM runs WHERE id = '${id}';`,
-        'COMMIT;',
-        'SQL'
-      ].join('\n')
-    )
-    await orca.storage.delete(`runmeta.${id}`).catch(() => undefined)
-    await orca.storage.delete(`auto.${id}`).catch(() => undefined)
-    await orca.storage.delete(`agents.${id}`).catch(() => undefined)
-    await orca.storage.delete(`skipped.${id}`).catch(() => undefined)
-    // удалили ран, за которым следил цикл опроса — отвязываем, чтобы в кэш
-    // не писалась пустая оболочка удалённого (панель перепривяжется сама)
-    if ((await orca.storage.get('html.runId').catch(() => null)) === id) {
-      await orca.storage.delete('html.runId').catch(() => undefined)
-    }
+    await purgeRun(id)
     void refresh()
     return { ok: true }
   })

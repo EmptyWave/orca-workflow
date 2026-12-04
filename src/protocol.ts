@@ -208,8 +208,25 @@ export type WfTemplate = {
    *  Пусто для шаблонов самой библиотеки. */
   libraryWorkers?: string[]
   /** Карточка координатора этого шаблона (`coordinator-<id>`, нет — общий `coordinator`):
-   *  панель подписывает ею вариант «по карточке». null — карточки нет. */
-  coordinator?: { slug: string; agent: string; model: string | null; effort: string | null } | null
+   *  панель подписывает ею вариант «по карточке» и правит её из формы. null — карточки нет. */
+  coordinator?: WfCoordinatorCard | null
+  /** Общая карточка `coordinator` — чтобы переключиться на неё в форме, не потеряв её промпт. */
+  coordinatorGeneral?: WfCoordinatorCard | null
+}
+
+/** Карточка координатора: кто ведёт ран и содержимое карточки. */
+export type WfCoordinatorCard = {
+  slug: string
+  agent: string
+  model: string | null
+  effort: string | null
+  /** Откуда карточка: '.orca/workers' проекта или библиотека (библиотечную править нельзя —
+   *  в проекте заводится своя). */
+  origin?: 'project' | 'library'
+  /** Текст карточки (`prompt:`). */
+  spec?: string | null
+  swarm?: WfSwarm
+  fallback?: string[]
 }
 
 declare module 'orca' {
@@ -270,6 +287,8 @@ declare module 'orca' {
         /** Модель из формы: координатору — при выбранном агенте; шагам того же агента без своей
          *  модели — как запасная. */
         raiseModel?: string | null
+        /** Погружение координатора из формы — Орка принимает effort только вместе с моделью. */
+        raiseEffort?: string | null
       }
       output: { jobId: string }
     }
@@ -293,9 +312,19 @@ declare module 'orca' {
     'settings.save': { input: { libraryDir: string; refreshMs: number; defaultAgent: string }; output: WfSettings }
     /** Specialists of a project (.orca/specialists) — the editor's dropdowns and manager. */
     'workers.list': { input: { projectPath: string }; output: { workers: WfSpecialist[] } }
-    /** Create or update one specialist file; slug names the file. */
+    /** Create or update one specialist file; slug names the file. `fallback` — цепочка
+     *  фейловера, чтобы переписанная из панели карточка её не теряла; `swarm` — рой. */
     'workers.save': {
-      input: { projectPath: string; slug: string; agent: string; model: string | null; effort: string | null; spec: string }
+      input: {
+        projectPath: string
+        slug: string
+        agent: string
+        model: string | null
+        effort: string | null
+        spec: string
+        fallback?: string[]
+        swarm?: { enable?: boolean; limit?: number | null }
+      }
       output: { ok: true }
     }
     /** Delete a specialist file; refuses while any project template still references it. */
@@ -304,8 +333,22 @@ declare module 'orca' {
      *  `orca agent installed`: их и принимают карточки и форма подъёма рана. */
     'models.list': {
       output: {
-        models: Array<{ id: string; label: string; agent: string }>
-        agents: Array<{ id: string; name: string; default: boolean }>
+        /** Модель каталога: `label` — имя, каким его видит Орка (алиас `opus` → «glm-5.4»);
+         *  `efforts` — уровни погружения, которые модель поддерживает, `effortsKnown` — каталог
+         *  их знает; `defaultEffort` — умолчание агента для этой модели. */
+        models: Array<{
+          id: string
+          label: string
+          agent: string
+          efforts: string[]
+          effortsKnown: boolean
+          defaultEffort: string | null
+          isDefault: boolean
+        }>
+        /** Агент из `orca agent installed`; `efforts` — уровни погружения при запуске, когда они
+         *  не зависят от модели (у antigravity — low/medium/high: Орка отклоняет xhigh, даже если
+         *  каталог моделей его перечисляет); null — уровни смотреть у модели. */
+        agents: Array<{ id: string; name: string; default: boolean; efforts: string[] | null }>
       }
     }
     /** A worker's report for one step (bounded transcript tail). */
