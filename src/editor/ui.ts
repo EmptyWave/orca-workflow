@@ -141,7 +141,8 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
   }
 
   // ---- project workers: dropdown data + the manager panel -------------------------
-  type Sp = { slug: string; agent: string; model: string | null; effort: string | null; swarm: { enabled: boolean; limit: number | null } | null; spec: string | null; error: string | null }
+  /** `file` — путь карточки относительно `.orca/workers`: карточки живут и во вложенных папках. */
+  type Sp = { slug: string; file?: string | null; agent: string; model: string | null; effort: string | null; swarm: { enabled: boolean; limit: number | null } | null; spec: string | null; error: string | null }
   let specialists: Sp[] = []
   /** Модели из каталога Орки (что реально резолвит прокси) — подсказки выпадашек model. */
   let catalogModels: CatalogModelRef[] = []
@@ -192,6 +193,8 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
   let projectPath: string | null = null
   /** Ошибка последней загрузки карточек — показываем её в менеджере, а не пустоту. */
   let spError: string | null = null
+  /** Файлы проекта, проигравшие одноимённой карточке того же каталога: на диске есть, не действуют. */
+  let shadowedCards: Array<{ file: string; by: string }> = []
   const request = <T>(name: string, input: unknown, timeoutMs = 30000): Promise<T> =>
     orca.plugin.request(name, input as never, { timeoutMs }) as Promise<T>
   async function loadSpecialists(): Promise<void> {
@@ -204,12 +207,14 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
     }
     try {
       const slugs = graph.steps.flatMap((st) => [st.specialist ?? '', ...(st.sub ?? []).map((c) => c.specialist ?? '')]).filter(Boolean)
-      const answer = await request<{ workers: Sp[]; projectPath: string | null }>('workers.listSmart', { slugs }, 60000)
+      const answer = await request<{ workers: Sp[]; projectPath: string | null; shadowed?: Array<{ file: string; by: string }> }>('workers.listSmart', { slugs }, 60000)
       specialists = answer.workers ?? []
+      shadowedCards = answer.shadowed ?? []
       if (answer.projectPath) projectPath = answer.projectPath
       if (specialists.length === 0) spError = `карточки не нашлись по слагам шаблона (${slugs.join(', ') || 'шаблон без воркеров'})`
     } catch (e) {
       specialists = []
+      shadowedCards = []
       spError = 'воркеры не загрузились: ' + (e instanceof Error ? e.message : String(e)) +
         ' — если редактор был открыт до обновления плагина, закрой вкладку и открой файл заново'
     }
@@ -418,6 +423,15 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
       info.className = 'grow'
       info.textContent = `${sp.slug} — ${sp.agent}${sp.model ? ' · ' + sp.model : ''}${sp.effort ? ' · ' + sp.effort : ''}`
       info.title = sp.spec ?? ''
+      // Карточка из вложенной папки помечается папкой — видно, где лежит её файл.
+      const folder = (sp.file ?? '').split('/').slice(0, -1).join('/')
+      if (folder !== '') {
+        const place = document.createElement('span')
+        place.className = 'tag'
+        place.textContent = `${folder}/`
+        place.title = `файл карточки: .orca/workers/${sp.file}`
+        row.append(place)
+      }
       if (tag) {
         const badge = document.createElement('span')
         badge.className = `tag${accent ? ' accent' : ''}`
@@ -462,7 +476,7 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
         }
         panel.setAttribute('data-busy', '1')
         try {
-          await request('workers.delete', { projectPath, slug: sp.slug }, 60000)
+          await request('workers.delete', { projectPath, slug: sp.slug, file: sp.file ?? undefined }, 60000)
           await loadSpecialists()
           await renderSpManager()
         } catch (error) {
@@ -502,6 +516,15 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
     if (stepWorkers.rest.length > 0) {
       const box = section('Остальные карточки проекта', 'В открытом шаблоне не используются; по алфавиту.')
       for (const sp of stepWorkers.rest) appendCard(sp, box)
+    }
+    if (shadowedCards.length > 0) {
+      // Одноимённые файлы, проигравшие корневой карточке: молча лежат на диске. Человек должен
+      // знать, что они есть и не действуют, — иначе правит не тот файл.
+      const note = document.createElement('div')
+      note.className = 'wfv-hint sp-only-unfiltered'
+      note.style.marginTop = '10px'
+      note.textContent = `Не действуют — скрыты одноимёнными карточками: ${shadowedCards.map((c) => `${c.file} (за ${c.by})`).join(', ')}. Удалите или переименуйте.`
+      panel.append(note)
     }
     applyFilter()
     const add = document.createElement('button')
@@ -611,6 +634,9 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
           {
             projectPath,
             slug: slugEl.value,
+            // Существующую карточку пишем в её файл (он может лежать во вложенной папке): по одному
+            // имени в корне заводилась вторая, одноимённая, и правка не действовала.
+            file: editing === 'new' ? undefined : editing.file ?? undefined,
             agent: agentEl.value,
             model: modelEl.value.trim() === '' ? null : modelEl.value.trim(),
             effort: effortEl.value.trim() === '' ? null : effortEl.value.trim(),

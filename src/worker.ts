@@ -1483,8 +1483,22 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   // ---- specialists (aip-style) -----------------------------------------------------------------
 
-  /** Loads `<repo>/.orca/specialists/*.yaml` and the library's `specialists/` in one batch. */
-  async function loadSpecialists(projectPath: string | null, onlyProject = false): Promise<WfSpecialist[]> {
+  /** Затемнённая карточка: файл с тем же именем, что у уже принятой карточки того же каталога. */
+  type ShadowedCard = { file: string; by: string }
+
+  /** Loads `<repo>/.orca/workers/*.yaml` and the library's `workers/` in one batch. A card answers
+   *  to its flat file name (`plan/code-researcher.yaml` → `code-researcher`) and to its path
+   *  without the extension (`plan/code-researcher`). One card per flat name: the project's card
+   *  beats the library's, and inside one directory the shallowest file wins (`web-searcher.yaml`
+   *  over `plan/web-searcher.yaml`), ties broken by path. Files that lost go to `shadowed` — the
+   *  editor tells the person, otherwise they sit on disk without any effect.
+   *  Прежде порядок был «как отсортировал find»: `plan/web-searcher.yaml` стоял раньше корневого
+   *  (p < w) и побеждал, а `docs-researcher.yaml` — раньше `plan/…` (d < p) и побеждал уже он. */
+  async function loadSpecialists(
+    projectPath: string | null,
+    onlyProject = false,
+    shadowed: ShadowedCard[] = []
+  ): Promise<WfSpecialist[]> {
     const root = projectPath ? projectPath.replace(/\/+$/, '') : null
     const dirs: Array<string> = []
     if (root) dirs.push(`${root}/.orca/workers`)
@@ -1494,10 +1508,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     const out: WfSpecialist[] = []
     // Cross-directory dedup: seenSlugs lives OUTSIDE the dir loop — the project's cards win
-    // over the library demos (dirs order), earlier sort order wins within one tree. A Map
-    // built from the list keeps the LAST duplicate, so without this the library's demo card
-    // silently overwrote the project card for every colliding slug (empty spec -> task-create
-    // dies mid-instantiate).
+    // over the library demos (dirs order). A Map built from the list keeps the LAST duplicate,
+    // so without this the library's demo card silently overwrote the project card for every
+    // colliding slug (empty spec -> task-create dies mid-instantiate).
     const seenSlugs = new Set<string>()
     for (const dir of dirs) {
       let listing = ''
@@ -1515,58 +1528,81 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (error instanceof BridgeError) throw error
         continue
       }
-      let current: string | null = null
-      const chunks: string[] = []
-      const flush = (): void => {
-        if (current) {
-              // Nested layout: `plan/code-researcher.yaml` answers both to `code-researcher`
-              // (flat name) and `plan/code-researcher`.
-              const rel = current.replace(/^\.\//, '').replace(/\.yaml$/, '')
-              const slug = rel.includes('/') ? rel.slice(rel.lastIndexOf('/') + 1) : rel
-              if (seenSlugs.has(slug)) return // an earlier entry with the same name wins
-              seenSlugs.add(slug)
-              seenSlugs.add(rel)
-              try {
-                const raw = parseYaml(fromBase64(chunks.join(''))) as { [k: string]: unknown }
-                out.push({
-                  slug,
-                  agent: String(raw.agent ?? 'claude'),
-                  model: typeof raw.model === 'string' ? raw.model : null,
-                  effort: typeof raw.effort === 'string' ? raw.effort : null,
-                  swarm: {
-                    enabled: (raw as { swarm?: { enable?: unknown } }).swarm?.enable === true,
-                    limit: typeof (raw as { swarm?: { limit?: unknown } }).swarm?.limit === 'number' && ((raw as { swarm?: { limit?: number } }).swarm?.limit as number) > 0
-                      ? Math.floor((raw as { swarm?: { limit?: number } }).swarm?.limit as number)
-                      : null
-                  },
-                  fallback: Array.isArray(raw.fallback) ? raw.fallback.map(String) : typeof raw.fallback === 'string' && raw.fallback !== '' ? [String(raw.fallback)] : [],
-                  // `prompt:` is the card key; `spec:` is the legacy spelling still used by
-                  // the shipped demo cards and older projects — read both.
-                  spec: typeof raw.prompt === 'string' ? raw.prompt : typeof raw.spec === 'string' && raw.spec !== '' ? raw.spec : null,
-                  error: null,
-                  origin
-                })
-          } catch (error) {
-            out.push({ slug, agent: 'claude', model: null, effort: null, swarm: { enabled: false, limit: null }, fallback: [], spec: null, error: message(error), origin })
-          }
-        }
+      // Файлы каталога: сначала карточки у корня, затем вложенные — по глубине, при равной
+      // глубине по пути. Так одноимённые карточки решаются всегда в пользу корневой.
+      const files: Array<{ rel: string; content: string }> = []
+      let current: { rel: string; chunks: string[] } | null = null
+      const close = (): void => {
+        if (current) files.push({ rel: current.rel, content: current.chunks.join('') })
+        current = null
       }
       for (const line of listing.split('\n')) {
         if (line.startsWith('__WF_LS__')) {
-          flush()
-          current = line.slice('__WF_LS__'.length).trim()
-          chunks.length = 0
+          close()
+          current = { rel: line.slice('__WF_LS__'.length).trim(), chunks: [] }
         } else if (line.trim() === '__WF_LE__') {
-          flush()
-          current = null
-          chunks.length = 0
-        } else if (current !== null) {
-          chunks.push(line.trim())
+          close()
+        } else if (current) {
+          current.chunks.push(line.trim())
         }
       }
-      flush()
+      close()
+      const depth = (rel: string): number => rel.replace(/^\.\//, '').split('/').length
+      files.sort((x, y) => depth(x.rel) - depth(y.rel) || x.rel.localeCompare(y.rel))
+      const winnerFile = new Map<string, string>()
+      for (const file of files) {
+        const rel = file.rel.replace(/^\.\//, '').replace(/\.yaml$/, '')
+        // Nested layout: `plan/code-researcher.yaml` answers both to `code-researcher`
+        // (flat name) and `plan/code-researcher`.
+        const slug = rel.includes('/') ? rel.slice(rel.lastIndexOf('/') + 1) : rel
+        if (seenSlugs.has(slug)) {
+          // Проиграла одноимённой карточке этого же каталога: файла она не заменяет и не действует.
+          if (winnerFile.has(slug)) shadowed.push({ file: `${rel}.yaml`, by: winnerFile.get(slug) as string })
+          continue
+        }
+        seenSlugs.add(slug)
+        seenSlugs.add(rel)
+        winnerFile.set(slug, `${rel}.yaml`)
+        try {
+          const raw = parseYaml(fromBase64(file.content)) as { [k: string]: unknown }
+          out.push({
+            slug,
+            // Путь карточки относительно `.orca/workers` — править и удалять её нужно в её файле.
+            file: `${rel}.yaml`,
+            agent: String(raw.agent ?? 'claude'),
+            model: typeof raw.model === 'string' ? raw.model : null,
+            effort: typeof raw.effort === 'string' ? raw.effort : null,
+            swarm: {
+              enabled: (raw as { swarm?: { enable?: unknown } }).swarm?.enable === true,
+              limit: typeof (raw as { swarm?: { limit?: unknown } }).swarm?.limit === 'number' && ((raw as { swarm?: { limit?: number } }).swarm?.limit as number) > 0
+                ? Math.floor((raw as { swarm?: { limit?: number } }).swarm?.limit as number)
+                : null
+            },
+            fallback: Array.isArray(raw.fallback) ? raw.fallback.map(String) : typeof raw.fallback === 'string' && raw.fallback !== '' ? [String(raw.fallback)] : [],
+            // `prompt:` is the card key; `spec:` is the legacy spelling still used by
+            // the shipped demo cards and older projects — read both.
+            spec: typeof raw.prompt === 'string' ? raw.prompt : typeof raw.spec === 'string' && raw.spec !== '' ? raw.spec : null,
+            error: null,
+            origin
+          })
+        } catch (error) {
+          out.push({ slug, file: `${rel}.yaml`, agent: 'claude', model: null, effort: null, swarm: { enabled: false, limit: null }, fallback: [], spec: null, error: message(error), origin })
+        }
+      }
     }
     return out
+  }
+
+  /** Файл карточки внутри каталога воркеров. `file` — путь существующей карточки относительно
+   *  него (только вниз, имя файла совпадает со слагом); без него — `<slug>.yaml` в корне.
+   *  Карточки живут и во вложенных папках (`plan/web-searcher.yaml`); запись по плоскому имени
+   *  создавала в корне вторую, одноимённую, и правка не действовала. */
+  function cardFileIn(root: string, slug: string, file: string | undefined | null): string {
+    if (file === undefined || file === null || file.trim() === '') return `${root}/${slug}.yaml`
+    const rel = file.trim().replace(/^\.?\//, '')
+    if (!/^[-A-Za-z0-9_]+(?:\/[-A-Za-z0-9_]+)*\.yaml$/.test(rel)) throw new BridgeError(`это не файл карточки: ${file}`, 'cli_error')
+    if (rel.split('/').pop() !== `${slug}.yaml`) throw new BridgeError(`файл «${rel}» не принадлежит воркеру «${slug}»`, 'cli_error')
+    return `${root}/${rel}`
   }
 
   /** Resolves `specialist:` references into agent/model/spec, in steps and sub-children. */
@@ -2837,21 +2873,22 @@ export default function activate(orca: OrcaWorkerApi): void {
     } catch {
       // репозитории недоступны — обойдёмся фокусным
     }
-    let best: { path: string; workers: WfSpecialist[]; score: number } | null = null
+    let best: { path: string; workers: WfSpecialist[]; score: number; shadowed: ShadowedCard[] } | null = null
     for (const path of candidates) {
       let workers: WfSpecialist[]
+      const shadowed: ShadowedCard[] = []
       try {
-        workers = await loadSpecialists(path, true)
+        workers = await loadSpecialists(path, true, shadowed)
       } catch {
         continue
       }
       if (workers.length === 0) continue
       const score = wanted.length === 0 ? 0 : wanted.filter((slug) => workers.some((w) => w.slug === slug)).length
-      if (!best || score > best.score) best = { path, workers, score }
+      if (!best || score > best.score) best = { path, workers, score, shadowed }
       if (best.score === wanted.length) break
     }
-    if (!best) return { workers: [], projectPath: null }
-    return { workers: best.workers, projectPath: best.path }
+    if (!best) return { workers: [], projectPath: null, shadowed: [] }
+    return { workers: best.workers, projectPath: best.path, shadowed: best.shadowed }
   })
 
   orca.panels.handle('workers.list', async ({ projectPath }) => {
@@ -2859,12 +2896,20 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { workers: await loadSpecialists(projectPath, true) }
   })
 
-  orca.panels.handle('workers.save', async ({ projectPath, slug, agent, model, effort, swarm, spec, fallback }) => {
+  orca.panels.handle('workers.save', async ({ projectPath, slug, agent, model, effort, swarm, spec, fallback, file }) => {
     if (projectPath) bridge.pin(projectPath)
     everUsed = true
-    const clean = slug.trim().replace(/[^a-z0-9-]/g, '-')
-    if (clean === '') throw new BridgeError('slug воркера не может быть пустым', 'cli_error')
+    // Существующую карточку пишем в её файл (он может лежать во вложенной папке), и её имя
+    // не перекрашиваем; нового воркера заводим в корне с нормализованным слагом.
+    const existing = typeof file === 'string' && file.trim() !== ''
+    // Слаг нового воркера: нижний регистр, всё вне букв, цифр и дефиса — в дефис, без дефисов
+    // по краям. Прежняя нормализация удаляла заглавные («New Guy» → `-ew--uy`).
+    const name = existing
+      ? slug.trim()
+      : slug.trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '')
+    if (name === '') throw new BridgeError('slug воркера не может быть пустым', 'cli_error')
     const dir = `${projectPath.replace(/\/+$/, '')}/.orca/workers`
+    const target = cardFileIn(dir, name, file)
     const yaml = [
       `agent: ${agent.trim() || 'claude'}`,
       model && model.trim() !== '' ? `model: ${model.trim()}` : null,
@@ -2877,14 +2922,16 @@ export default function activate(orca: OrcaWorkerApi): void {
       spec.trim() !== '' ? `prompt: |\n${spec.replace(/\n$/, '').split('\n').map((l) => '  ' + l).join('\n')}` : null
     ].filter((x): x is string => x !== null).join('\n') + '\n'
     await bridge.run(
-      `mkdir -p ${shellPath(dir)} && echo ${shellQuote(toBase64(yaml))} | base64 -d > ${shellPath(`${dir}/${clean}.yaml`)}`
+      `mkdir -p ${shellPath(target.slice(0, target.lastIndexOf('/')))} && echo ${shellQuote(toBase64(yaml))} | base64 -d > ${shellPath(target)}`
     )
-    return { ok: true as const }
+    return { ok: true as const, file: target.slice(dir.length + 1) }
   })
 
-  orca.panels.handle('workers.delete', async ({ projectPath, slug }) => {
+  orca.panels.handle('workers.delete', async ({ projectPath, slug, file }) => {
     if (projectPath) bridge.pin(projectPath)
     everUsed = true
+    const cardDir = `${projectPath.replace(/\/+$/, '')}/.orca/workers`
+    const target = cardFileIn(cardDir, slug.trim(), file)
     // Refuse while any project template still references the worker.
     const wfDir = `${projectPath.replace(/\/+$/, '')}/.orca/workflows`
     let listing = ''
@@ -2910,7 +2957,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
     const rmRoot = projectPath.replace(/\/+$/, '')
-    await bridge.run(`rm -f ${shellPath(`${rmRoot}/.orca/workers/${slug}.yaml`)} ${shellPath(`${rmRoot}/.orca/specialists/${slug}.yaml`)}`)
+    await bridge.run(`rm -f ${shellPath(target)} ${shellPath(`${rmRoot}/.orca/specialists/${slug}.yaml`)}`)
     return { ok: true as const }
   })
 

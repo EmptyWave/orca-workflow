@@ -192,6 +192,9 @@ export type WfSpecialist = {
   swarm: WfSwarm
   /** Откуда карточка: '.orca/workers' проекта или библиотека. */
   origin?: 'project' | 'library'
+  /** Путь файла карточки относительно `.orca/workers` (`plan/web-searcher.yaml`): править и
+   *  удалять карточку нужно в её файле. */
+  file?: string | null
 }
 
 export type WfTemplate = {
@@ -324,11 +327,23 @@ declare module 'orca' {
         spec: string
         fallback?: string[]
         swarm?: { enable?: boolean; limit?: number | null }
+        /** Файл существующей карточки относительно `.orca/workers` — правка идёт в него; без
+         *  поля новый воркер заводится в корне как `<slug>.yaml`. */
+        file?: string
       }
-      output: { ok: true }
+      output: { ok: true; file: string }
+    }
+    /** Cards of the project that lost to a same-named card of the same directory (the
+     *  shallowest file wins): they sit on disk without any effect. */
+    'workers.listSmart': {
+      input: { slugs: string[] }
+      output: { workers: WfSpecialist[]; projectPath: string | null; shadowed: Array<{ file: string; by: string }> }
     }
     /** Delete a specialist file; refuses while any project template still references it. */
-    'workers.delete': { input: { projectPath: string; slug: string }; output: { ok: true } }
+    'workers.delete': {
+      input: { projectPath: string; slug: string; file?: string }
+      output: { ok: true }
+    }
     /** Модели из каталога Орки (по агентам) и агенты, которые Орка умеет запускать —
      *  `orca agent installed`: их и принимают карточки и форма подъёма рана. */
     'models.list': {
