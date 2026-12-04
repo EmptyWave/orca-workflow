@@ -1,6 +1,6 @@
 // Core editor logic: decode/emit round-trip through the real parser, validation, layout.
 import { assert, test } from 'orca/testing'
-import { autoLayout, decode, emit, mergeGraphs, modelsForAgent, validate } from './core'
+import { autoLayout, decode, emit, mergeGraphs, modelsForAgent, orderWorkers, validate, workerSlugsOf } from './core'
 import { parseTemplate } from '../workflow'
 import { parseYaml } from '../yaml'
 
@@ -178,4 +178,29 @@ test('modelsForAgent: полю «модель» — только модели а
   assert.deepEqual(modelsForAgent(catalog, 'codex', cards), ['gpt-5'], 'агента нет в каталоге — остаются модели его карточек')
   assert.deepEqual(modelsForAgent(catalog, '', cards), [], 'без агента списка нет')
   assert.deepEqual(modelsForAgent(catalog, null, cards), [], 'агент не задан — списка нет')
+})
+
+test('workerSlugsOf / orderWorkers: сначала воркеры воркфлоу в порядке упоминания, потом остальные по алфавиту', () => {
+  const graph = decode(`id: demo
+title: 'Демо'
+steps:
+  - id: plan
+    worker: planner
+    sub:
+      - { id: research, worker: researcher }
+  - id: dev
+    worker: coder
+  - id: rev
+    worker: reviewer
+    sub:
+      - { id: extra, worker: planner }
+`)
+  assert.deepEqual(workerSlugsOf(graph), ['planner', 'researcher', 'coder', 'reviewer'], 'порядок первого упоминания; повтор planner у подшага не дублируется')
+  const cards = [{ slug: 'Zeta' }, { slug: 'reviewer' }, { slug: 'coder' }, { slug: 'api-tester' }, { slug: 'planner' }, { slug: 'beta-10' }, { slug: 'beta-9' }, { slug: 'absent-flow-card' }]
+  const { used, rest } = orderWorkers(cards, workerSlugsOf(graph))
+  assert.deepEqual(used.map((c) => c.slug), ['planner', 'coder', 'reviewer'], 'используемые — в порядке воркфлоу (имя воркера сравнивается точно, как в движке); researcher не заведён в проекте и в списке его нет')
+  assert.deepEqual(rest.map((c) => c.slug), ['absent-flow-card', 'api-tester', 'beta-9', 'beta-10', 'Zeta'], 'остальные по алфавиту — без учёта регистра, числа — по значению')
+  // Ссылка на воркер, которого в шаблоне больше нет, не попадает ни в один список.
+  const none = orderWorkers(cards, ['ghost'])
+  assert.deepEqual(none, { used: [], rest: orderWorkers(cards, []).rest })
 })

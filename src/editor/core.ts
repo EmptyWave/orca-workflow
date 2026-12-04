@@ -83,6 +83,36 @@ export function modelsForAgent(
   return out
 }
 
+/** Слоги воркеров шаблона в порядке первого упоминания: шаги по порядку, у каждого — его подшаги. */
+export function workerSlugsOf(graph: WfGraph): string[] {
+  const out: string[] = []
+  const push = (slug: string | null | undefined): void => {
+    const value = (slug ?? '').trim()
+    if (value !== '' && !out.includes(value)) out.push(value)
+  }
+  for (const step of graph.steps) {
+    push(step.specialist)
+    for (const child of step.sub ?? []) push(child.specialist)
+  }
+  return out
+}
+
+/** Карточки воркеров в два списка: `used` — те, на которые ссылается воркфлоу, в порядке
+ *  упоминания в нём; `rest` — остальные карточки проекта по алфавиту. */
+export function orderWorkers<T extends { slug: string }>(cards: T[], usedSlugs: string[]): { used: T[]; rest: T[] } {
+  const bySlug = new Map(cards.map((card) => [card.slug, card]))
+  const used: T[] = []
+  for (const slug of usedSlugs) {
+    const card = bySlug.get(slug)
+    if (card) {
+      used.push(card)
+      bySlug.delete(slug)
+    }
+  }
+  const rest = [...bySlug.values()].sort((a, b) => a.slug.localeCompare(b.slug, 'ru', { sensitivity: 'base', numeric: true }))
+  return { used, rest }
+}
+
 export function topoSortSteps(steps: WfStep[]): WfStep[] {
   const byId = new Map(steps.map((s) => [s.id, s]))
   const seen = new Set<string>()

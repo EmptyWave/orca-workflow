@@ -2,7 +2,7 @@
 // an inspector (including the gate section), toolbar and YAML preview. Vanilla, no libraries.
 import type { EditorSession } from 'orca/frame'
 import type { WfStep } from '../protocol'
-import { autoLayout, emit, NODE_H, NODE_W, SUB_GAP_X, validate, modelsForAgent, type CatalogModelRef, type WfGraph } from './core'
+import { autoLayout, emit, NODE_H, NODE_W, SUB_GAP_X, validate, modelsForAgent, orderWorkers, workerSlugsOf, type CatalogModelRef, type WfGraph } from './core'
 
 const STYLE = `
 .wfv{display:flex;flex-direction:column;height:100vh;color:var(--orca-foreground);background:var(--orca-background);font:13px -apple-system,system-ui,sans-serif}
@@ -48,6 +48,10 @@ const STYLE = `
 .wfv-spmgr .swarm-row input[type='checkbox']{width:auto;margin:0}
 .wfv-spmgr .swarm-row input[type='number']{width:72px;flex:0 0 72px}
 .wfv-spmgr .sp-row .grow{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wfv-spmgr [hidden]{display:none!important}
+.wfv-spmgr .sp-search{width:100%;box-sizing:border-box;margin:0 0 4px;padding:4px 6px;border:1px solid var(--orca-input);border-radius:var(--orca-radius);background:var(--orca-background);color:var(--orca-foreground);font:12px inherit}
+.wfv-spmgr .sp-row .tag{flex:none;border:1px solid var(--orca-border);border-radius:999px;padding:0 7px;white-space:nowrap;font-size:10.5px;color:var(--orca-muted-foreground)}
+.wfv-spmgr .sp-row .tag.accent{border-color:var(--orca-accent);color:var(--orca-accent)}
 .wfv-spmgr button{font:11.5px inherit;padding:2px 8px;border:1px solid var(--orca-border);border-radius:var(--orca-radius);background:var(--orca-background);color:var(--orca-foreground);cursor:pointer}
 .wfv-spmgr button.icon{padding:3px 5px;line-height:0;display:inline-flex;align-items:center;justify-content:center;color:var(--orca-muted-foreground)}
 .wfv-spmgr button.icon:hover{color:var(--orca-foreground)}
@@ -146,6 +150,14 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
   /** Модели поля «модель» — только агента шага: каталог Орки + карточки проекта с тем же агентом. */
   const modelOptions = (agent: string | null | undefined): string[] =>
     modelsForAgent(catalogModels, agent, specialists.map((sp) => ({ agent: sp.agent, model: sp.model })))
+  /** Карточки координатора (`coordinator`, `coordinator-<id>`) — не воркеры шагов. */
+  const isCoordinatorSlug = (slug: string): boolean => slug === 'coordinator' || slug.startsWith('coordinator-')
+  /** Подсказки имени воркера для шага и подшага: сначала воркеры этого воркфлоу (в порядке
+   *  использования), затем остальные карточки проекта по алфавиту. Набранный текст ищет по подстроке. */
+  const workerOptions = (): string[] => {
+    const { used, rest } = orderWorkers(specialists.filter((sp) => !isCoordinatorSlug(sp.slug)), workerSlugsOf(graph))
+    return [...used, ...rest].map((sp) => sp.slug)
+  }
   /** Агенты, что принимает `--agent` (`orca agent installed`) — подсказки полей агента и fallback.
    *  Списка имён в коде быть не должно: новый агент (antigravity) появлялся в Орке, а в полях — нет. */
   let installedAgents: string[] = []
@@ -264,6 +276,9 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
 
   // ---- specialists manager --------------------------------------------------------------
   let spPanel: HTMLElement | null = null
+  /** Текст поиска по карточкам — живёт, пока открыт редактор: перерисовка после сохранения
+   *  или удаления не должна сбрасывать его. */
+  let spQuery = ''
   function toggleSpecialists(): void {
     if (spPanel) {
       spPanel.remove()
@@ -315,57 +330,97 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
       panel.append(note)
       return
     }
+    // Поиск по карточкам — имя, агент, модель, погружение. Фильтрует строки на месте и скрывает
+    // секции, в которых не осталось видимых карточек; кнопки создания на время поиска прячутся.
+    const search = document.createElement('input')
+    search.type = 'text'
+    search.className = 'sp-search'
+    search.placeholder = 'поиск: воркер, агент, модель'
+    search.autocomplete = 'off'
+    search.value = spQuery
+    const count = document.createElement('div')
+    count.className = 'wfv-hint'
+    count.style.margin = '0 0 2px'
+    const applyFilter = (): void => {
+      const wanted = spQuery.trim().toLowerCase()
+      let visible = 0
+      for (const row of Array.from(panel.querySelectorAll<HTMLElement>('.sp-row'))) {
+        const show = wanted === '' || (row.dataset.spSearch ?? '').includes(wanted)
+        row.hidden = !show
+        if (show) visible += 1
+      }
+      for (const box of Array.from(panel.querySelectorAll<HTMLElement>('.sp-section'))) {
+        // секция с кнопкой, но без строк (нет карточки координатора) поиском не трогается
+        box.hidden = box.querySelector('.sp-row') !== null && box.querySelector('.sp-row:not([hidden])') === null
+      }
+      for (const only of Array.from(panel.querySelectorAll<HTMLElement>('.sp-only-unfiltered'))) only.hidden = wanted !== ''
+      count.textContent = wanted === '' ? '' : visible === 0 ? 'ничего не найдено' : `найдено: ${visible}`
+    }
+    search.addEventListener('input', () => {
+      spQuery = search.value
+      closeInlineForm() // форма карточки, выпавшей из фильтра, не должна оставаться на экране
+      applyFilter()
+    })
+    panel.append(search, count)
+
     // Карточки координатора — отдельной секцией наверху: шаги их не ссылаются, и в общем списке
     // они не отличимы от воркеров. Активная для открытого шаблона — coordinator-<id>, без неё — общая.
-    const isCoordinator = (slug: string): boolean => slug === 'coordinator' || slug.startsWith('coordinator-')
     const flowCard = `coordinator-${graph.id}`
     const activeCard = specialists.some((sp) => sp.slug === flowCard) ? flowCard : 'coordinator'
-    const coordinatorBadge = (slug: string): string => {
-      if (slug === activeCard) return slug === flowCard ? 'координатор этого флоу' : 'общий — ведёт этот флоу, своей нет'
-      return slug === 'coordinator' ? 'общий — для флоу без своей' : `координатор флоу «${slug.slice('coordinator-'.length)}»`
+    // Пометка короткая: строка узкая, и длинная сжимала имя карточки до «c…». Пояснение — в подсказке.
+    const coordinatorBadge = (slug: string): { text: string; title: string } => {
+      if (slug === flowCard) return { text: 'этот флоу', title: 'Координатор этого флоу: карточка coordinator-<id> заменяет общую целиком' }
+      if (slug === 'coordinator') {
+        return activeCard === 'coordinator'
+          ? { text: 'общий', title: 'Ведёт этот флоу — своей карточки coordinator-<id> у него нет' }
+          : { text: 'общий', title: 'Для флоу без своей карточки coordinator-<id>' }
+      }
+      return { text: `флоу «${slug.slice('coordinator-'.length)}»`, title: `Координатор флоу «${slug.slice('coordinator-'.length)}» — на этот шаблон не действует` }
     }
-    const subhead = (text: string, hint?: string): void => {
+    const byName = (x: Sp, y: Sp): number => x.slug.localeCompare(y.slug, 'ru', { sensitivity: 'base', numeric: true })
+    // Порядок карточек: координатор (активная первая) → воркеры этого воркфлоу в порядке
+    // использования → остальные карточки проекта по алфавиту.
+    const coordinators = specialists
+      .filter((sp) => isCoordinatorSlug(sp.slug))
+      .sort((x, y) => Number(y.slug === activeCard) - Number(x.slug === activeCard) || byName(x, y))
+    const stepWorkers = orderWorkers(
+      specialists.filter((sp) => !isCoordinatorSlug(sp.slug)),
+      workerSlugsOf(graph)
+    )
+
+    // Секции — контейнеры: поиск скрывает секцию целиком, когда в ней не осталось видимых карточек.
+    const section = (title: string, hint?: string): HTMLElement => {
+      const box = document.createElement('div')
+      box.className = 'sp-section'
       const h = document.createElement('div')
       h.className = 'wfv-hint'
       h.style.cssText = 'margin:10px 0 4px;font-weight:600;color:var(--orca-foreground)'
-      h.textContent = text
-      panel.append(h)
+      h.textContent = title
+      box.append(h)
       if (hint) {
         const n = document.createElement('div')
         n.className = 'wfv-hint'
         n.style.lineHeight = '1.5'
         n.textContent = hint
-        panel.append(n)
+        box.append(n)
       }
+      panel.append(box)
+      return box
     }
-    // Стабильная сортировка: карточки координатора вперёд, активная — первая; порядок воркеров как был.
-    const sorted = [...specialists].sort(
-      (a, b) => Number(isCoordinator(b.slug)) - Number(isCoordinator(a.slug)) || Number(b.slug === activeCard) - Number(a.slug === activeCard)
-    )
-    let seenWorker = false
-    let seenCoordinator = false
-    for (const sp of sorted) {
-      if (isCoordinator(sp.slug) && !seenCoordinator) {
-        seenCoordinator = true
-        subhead('Координатор', 'Ведёт ран. По умолчанию действует карточка: агент, модель и effort из неё; агент и модель, выбранные в форме «Поднять Run», её перекрывают.')
-      }
-      if (!isCoordinator(sp.slug) && !seenWorker) {
-        seenWorker = true
-        subhead('Воркеры шагов')
-      }
+    const appendCard = (sp: Sp, into: HTMLElement, tag?: { text: string; title: string }, accent = false): void => {
       const row = document.createElement('div')
       row.className = 'sp-row'
+      row.dataset.spSearch = `${sp.slug} ${sp.agent} ${sp.model ?? ''} ${sp.effort ?? ''}`.toLowerCase()
       const info = document.createElement('span')
       info.className = 'grow'
       info.textContent = `${sp.slug} — ${sp.agent}${sp.model ? ' · ' + sp.model : ''}${sp.effort ? ' · ' + sp.effort : ''}`
       info.title = sp.spec ?? ''
-      if (isCoordinator(sp.slug)) {
-        const tag = document.createElement('span')
-        tag.className = 'wfv-hint'
-        tag.style.cssText = 'flex:none;border:1px solid var(--orca-border);border-radius:999px;padding:0 7px;white-space:nowrap'
-        if (sp.slug === activeCard) tag.style.cssText += ';border-color:var(--orca-accent);color:var(--orca-accent)'
-        tag.textContent = coordinatorBadge(sp.slug)
-        row.append(tag)
+      if (tag) {
+        const badge = document.createElement('span')
+        badge.className = `tag${accent ? ' accent' : ''}`
+        badge.textContent = tag.text
+        badge.title = tag.title
+        row.append(badge)
       }
       // Клик по пункту разворачивает/сворачивает его форму (карандаш — то же самое)
       const toggleRowForm = (): void => {
@@ -416,13 +471,17 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
         }
       })
       row.append(info, edit, rm)
-      panel.append(row)
+      into.append(row)
     }
-    if (!seenCoordinator) {
+    if (coordinators.length > 0) {
+      const box = section('Координатор', 'Ведёт ран. По умолчанию действует карточка: агент, модель и effort из неё; агент и модель, выбранные в форме «Поднять Run», её перекрывают.')
+      for (const sp of coordinators) appendCard(sp, box, coordinatorBadge(sp.slug), sp.slug === activeCard)
+    } else {
       // Без карточки ран ведёт агент по умолчанию из настроек — предлагаем завести свою для этого флоу.
-      subhead('Координатор', 'Ведёт ран. Без карточки — агент по умолчанию из настроек плагина, если в форме «Поднять Run» не выбран другой.')
+      const box = section('Координатор', 'Ведёт ран. Без карточки — агент по умолчанию из настроек плагина, если в форме «Поднять Run» не выбран другой.')
       const create = document.createElement('button')
       create.textContent = `+ Карточка координатора для «${graph.id}»`
+      create.className = 'sp-only-unfiltered'
       create.style.margin = '2px 0 0'
       create.addEventListener('click', () => {
         closeInlineForm()
@@ -431,11 +490,20 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
         create.after(f)
         inlineForm = f
       })
-      panel.append(create)
+      box.append(create)
     }
-    if (!seenWorker) subhead('Воркеры шагов')
+    if (stepWorkers.used.length > 0) {
+      const box = section('В этом воркфлоу', 'На них ссылаются шаги шаблона — в порядке использования.')
+      for (const sp of stepWorkers.used) appendCard(sp, box)
+    }
+    if (stepWorkers.rest.length > 0) {
+      const box = section('Остальные карточки проекта', 'В открытом шаблоне не используются; по алфавиту.')
+      for (const sp of stepWorkers.rest) appendCard(sp, box)
+    }
+    applyFilter()
     const add = document.createElement('button')
     add.textContent = '+ Новый воркер'
+    add.className = 'sp-only-unfiltered'
     add.style.marginTop = '8px'
     add.addEventListener('click', () => {
       closeInlineForm()
@@ -735,7 +803,9 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
     for (const step of graph.steps) {
       const p = graph.layout[step.id] ?? { x: 0, y: 0 }
       const g = document.createElementNS('http://www.w3.org/2000/svg', 'g')
-      g.setAttribute('class', 'wfv-node' + (step.agent ? '' : ' barrier') + (selection?.kind === 'node' && selection.id === step.id ? ' selected' : ''))
+      // Барьер — шаг без исполнителя вовсе. Шаг с карточкой воркера (specialist) исполнителя имеет:
+      // агент берётся из карточки, и пунктиром «барьера» он быть не должен.
+      g.setAttribute('class', 'wfv-node' + (step.agent || step.specialist ? '' : ' barrier') + (selection?.kind === 'node' && selection.id === step.id ? ' selected' : ''))
       g.setAttribute('transform', `translate(${p.x} ${p.y})`)
       const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect')
       rect.setAttribute('width', String(NODE_W))
@@ -935,8 +1005,10 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
       list.innerHTML = ''
       active = -1
     }
-    const open = (): void => {
-      const typed = input.value.trim().toLowerCase()
+    // Фокус и клик раскрывают весь список: иначе поле с уже вписанным значением раскрывалось
+    // в одну строку — само это значение. Ищет по подстроке только текст, набранный после.
+    const open = (filterByInput: boolean): void => {
+      const typed = filterByInput ? input.value.trim().toLowerCase() : ''
       const all = options().filter((o, i, arr) => arr.indexOf(o) === i)
       const filtered = all.filter((o) => o.toLowerCase().includes(typed))
       list.innerHTML = ''
@@ -968,8 +1040,8 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
       active = -1
       wrap.classList.add('open')
     }
-    input.addEventListener('focus', open)
-    input.addEventListener('click', open)
+    input.addEventListener('focus', () => open(false))
+    input.addEventListener('click', () => open(false))
     input.addEventListener('input', () => {
       softEdit = true
       try {
@@ -977,7 +1049,7 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
       } finally {
         softEdit = false
       }
-      open()
+      open(true)
     })
     input.addEventListener('blur', () => setTimeout(close, 120))
     input.addEventListener('keydown', (e) => {
@@ -1037,7 +1109,7 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
         push()
       }))
       inspector.append(field('Заголовок', child.title ?? '', (v) => { child.title = v === '' ? null : v; push() }))
-      inspector.append(field('worker — имя воркера', child.specialist ?? '', (v) => {
+      inspector.append(comboField('worker — имя воркера', child.specialist ?? '', workerOptions, (v) => {
         child.specialist = v.trim() === '' ? null : v.trim()
         if (child.specialist) child.agent = null
         push()
@@ -1097,7 +1169,7 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
       push()
     }))
     inspector.append(field('Заголовок', step.title ?? '', (v) => { step.title = v === '' ? null : v; push() }))
-    inspector.append(field('worker — имя воркера (называется один раз)', step.specialist ?? '', (v) => {
+    inspector.append(comboField('worker — имя воркера (называется один раз)', step.specialist ?? '', workerOptions, (v) => {
       step.specialist = v.trim() === '' ? null : v.trim()
       if (step.specialist) step.agent = null // либо specialist, либо agent
       push()
