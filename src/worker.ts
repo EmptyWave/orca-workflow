@@ -61,6 +61,35 @@ const PROMPT_DELIVERED = new Set(['journaled', 'handed-to-terminal'])
  *  поэтому положительный список имён здесь не годится — только отрицательный. */
 const BARE_SHELL_TITLE = /^(|terminal(\s*\d+)?|shell|zsh|bash|sh|fish|cmd|powershell|pwsh)$/i
 
+export type CoordinatorCardLike = { agent: string; model: string | null; effort: string | null } | undefined
+export type CoordinatorLaunch = {
+  agent: string
+  model: string | null
+  effort: string | null
+  /** 'form' — агент выбран в форме; 'card' — по карточке координатора; 'default' — ни того, ни другого. */
+  source: 'form' | 'card' | 'default'
+}
+/** Кем запускать координатора. `formAgent` пуст — «по карточке»: карточка целиком (агент,
+ *  модель, effort). Агент выбран в форме — это решение человека здесь и сейчас, оно сильнее
+ *  карточки; модель и effort карточки к другому агенту не приделываем: модель — из формы или
+ *  своя у агента по умолчанию, effort карточки идёт только с её же агентом и моделью.
+ *  До этого карточка перекрывала форму: выбранный в форме antigravity уходил лишь в шаги,
+ *  а координатор поднимался по карточке (claude · opus). */
+export function coordinatorLaunch(
+  card: CoordinatorCardLike,
+  formAgent: string,
+  formModel: string,
+  fallbackAgent: string
+): CoordinatorLaunch {
+  const cardAgent = card?.agent ?? null
+  const cardModel = cardAgent ? card?.model ?? null : null
+  const cardEffort = cardModel ? card?.effort ?? null : null
+  const agent = formAgent !== '' ? formAgent : cardAgent ?? fallbackAgent
+  const model = formModel !== '' ? formModel : formAgent === '' ? cardModel : null
+  const effort = agent === cardAgent && model === cardModel ? cardEffort : null
+  return { agent, model, effort, source: formAgent !== '' ? 'form' : cardAgent ? 'card' : 'default' }
+}
+
 function shellQuote(text: string): string {
   return `'${text.replace(/'/g, "'\\''")}'`
 }
@@ -490,7 +519,8 @@ export default function activate(orca: OrcaWorkerApi): void {
           stopped: pilotState.driver === 'coordinator' ? null : pilotState.stopped ?? null,
           actions: pilotState.actions,
           driver: pilotState.driver ?? 'autopilot',
-          coordinatorTerminal: pilotState.coordinatorTerminal ?? null
+          coordinatorTerminal: pilotState.coordinatorTerminal ?? null,
+          coordinator: pilotState.coordinator ?? null
         }
       : null
     return { at, run, tasks: orderTasks(tasks), gates, workers, error: null, pilot }
@@ -590,6 +620,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     driver: 'coordinator' | 'autopilot' | null
     /** The coordinator agent's terminal, when driver is 'coordinator'. */
     coordinatorTerminal: string | null
+    /** Кем запущен координатор (агент, модель, effort; форма или карточка) — панель показывает в ране. */
+    coordinator?: CoordinatorLaunch | null
     reviews: Record<string, { devTaskId: string; devStepId: string; maxRounds: number; source: 'verdict' | 'failure' }>
     optionals: Record<string, { parentTaskId: string; stepId: string }>
     /** Задача, удерживаемая гейтом, → on_skip.goto её шага (для кнопки skip в панели). */
@@ -1311,7 +1343,8 @@ export default function activate(orca: OrcaWorkerApi): void {
           file,
           steps: parsed.steps,
           error: null,
-          missingWorkers: []
+          missingWorkers: [],
+          coordinator: null
         })
         for (const step of parsed.steps) if (parsed.specFiles[step.id]) specFiles[parsed.specFiles[step.id] as string] = null
       } catch (error) {
@@ -1323,7 +1356,8 @@ export default function activate(orca: OrcaWorkerApi): void {
           file,
           steps: [],
           error: message(error),
-          missingWorkers: []
+          missingWorkers: [],
+          coordinator: null
         })
       }
     }
@@ -1340,6 +1374,11 @@ export default function activate(orca: OrcaWorkerApi): void {
         .filter((st) => !known.has(st.specialist as string) && !st.agent)
         .map((st) => st.specialist as string)
       template.missingWorkers = [...new Set(missing)]
+      // Карточка координатора шаблона (агент, модель, effort) — панель подписывает ею «по карточке».
+      const coord = coordinatorFor(template.id, specialists)
+      template.coordinator = coord
+        ? { slug: coord.slug, agent: coord.agent, model: coord.model, effort: coord.effort }
+        : null
       // Проектный шаблон: воркеры, у которых нет карточки в проекте, работают библиотечной —
       // панель называет их, чтобы подмена не была тайной.
       const originOf = new Map(specialists.map((sp) => [sp.slug, sp.origin]))
@@ -1529,14 +1568,19 @@ export default function activate(orca: OrcaWorkerApi): void {
     objective: string
     baseBranch: string | null
     worktreeName: string
-    agent: string
+    /** Агент, выбранный в форме: им запускается координатор. Пусто — по карточке координатора
+     *  (`coordinator-<id шаблона>`, нет — `coordinator`); нет и её — агент по умолчанию из настроек. */
+    agent?: string | null
     /** Точное имя git-ветки рана без префикса логина; null — пусть Orca даст <логин>/<имя>. */
     branch?: string | null
     /** Контекст от предыдущей работы (ворктри/ран/файлы) — уходит в бриф координатора. */
     context?: string | null
-    /** Модель рана: дефолт для шагов БЕЗ явной model в карточке/шаблоне. */
+    /** Модель из формы: координатору — если агент выбран в форме; шагам ТОГО ЖЕ агента без своей
+     *  модели — как запасная (id моделей у агентов разные). */
     raiseModel?: string | null
   }): Promise<string> {
+    const formAgent = (input.agent ?? '').trim()
+    const formModel = (input.raiseModel ?? '').trim()
     // Адрес от панели мог быть закэширован ещё до переезда (через симлинк): дальше он идёт
     // в селекторы Орки, которые симлинки не разрешают, — приводим к настоящему сразу.
     if (input.projectPath) input.projectPath = realPath(input.projectPath)
@@ -1593,7 +1637,15 @@ export default function activate(orca: OrcaWorkerApi): void {
         // координатора — ошибка конфигурации, ран с ней не создаём (иначе в истории
         // остаётся пустой ран без задач).
         const specialists = await loadSpecialists(input.projectPath)
-        coordinatorCardChecked(template.id, specialists)
+        const coordinator = coordinatorCardChecked(template.id, specialists)
+        // Кем запускать координатора: явный выбор в форме сильнее карточки (coordinatorLaunch).
+        const storedAgent = await orca.settings.get('defaultAgent')
+        const launch = coordinatorLaunch(
+          coordinator,
+          formAgent,
+          formModel,
+          typeof storedAgent === 'string' && storedAgent.trim() !== '' ? storedAgent.trim() : 'claude'
+        )
         if (template.missingWorkers.length > 0) {
           throw new BridgeError(
             `нет карточек воркеров: ${template.missingWorkers.join(', ')} — создай их в .orca/workers или через кнопку «Воркеры» в редакторе`,
@@ -1662,7 +1714,8 @@ export default function activate(orca: OrcaWorkerApi): void {
             stepId: unit.id,
             agent: unit.agent,
             // карточная модель приоритетна; модель рана — дефолт для карточек без model
-            model: unit.model ?? (input.raiseModel && input.raiseModel !== '' ? input.raiseModel : null),
+            // Модель из формы — запасная для шагов ТОГО ЖЕ агента без своей модели: id моделей у агентов разные.
+            model: unit.model ?? (formModel !== '' && unit.agent === formAgent ? formModel : null),
             effort: unit.model ? unit.effort : null,
             fallback: unit.fallback ?? [],
             // Flow position of the unit: the CLI reorders task-list freely (status flips,
@@ -1743,6 +1796,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           stopped: null,
           driver: 'coordinator',
           coordinatorTerminal: null,
+          coordinator: launch,
           worktreePath: reusePath,
           briefRel: briefRelPath(run.runId)
         })
@@ -1797,7 +1851,6 @@ export default function activate(orca: OrcaWorkerApi): void {
         // Карточка координатора — по соглашению имени: `coordinator-<id шаблона>` (своя роль
         // и специфика флоу), нет такой — общий `coordinator`. Поле в шаблоне не нужно: у рана
         // ровно один шаблон — значит, и карточка предсказуема.
-        const coordinator = coordinatorFor(template.id, specialists)
         const brief = coordinatorBrief(run.runId, template, objectiveSeed, input.worktreeName, input.projectPath, input.context ?? null, coordinatorSpec(coordinator))
         // The brief lives as a file too: any session in the run's worktree can pick up the
         // coordinator role (run-use + read the brief) — the role is portable, not nailed
@@ -1836,16 +1889,14 @@ export default function activate(orca: OrcaWorkerApi): void {
           // through it, in the run's own worktree; one verification + retry as a belt.
           const launchVerified = async (): Promise<string> => {
             const selector = runWorktreePath ? `path:${runWorktreePath}` : `name:${input.worktreeName}`
-            // Модель и effort — из карточки координатора, как у воркеров (effort только при модели).
-            // Модель из формы рана — умолчание для ШАГОВ без своей модели, координатора не касается.
-            const coordModel = coordinator?.model ?? null
-            const coordEffort = coordModel ? coordinator?.effort ?? null : null
+            // Агент, модель и effort — решено выше (`launch`): форма сильнее карточки,
+            // effort идёт только вместе с моделью.
             for (let attempt = 0; attempt < 2; attempt++) {
               // Отказ команды (неизвестный агент, нет воркспейса) летит дальше — как и раньше.
               const out = await bridge.run(
-                `orca agent launch --agent ${shellQuote(coordinator?.agent ?? input.agent)} --worktree ${shellQuote(selector)} --prompt ${shellQuote(brief)}${
-                  coordModel ? ` --model ${shellQuote(coordModel)}` : ''
-                }${coordEffort ? ` --effort ${shellQuote(coordEffort)}` : ''} --focus --json`,
+                `orca agent launch --agent ${shellQuote(launch.agent)} --worktree ${shellQuote(selector)} --prompt ${shellQuote(brief)}${
+                  launch.model ? ` --model ${shellQuote(launch.model)}` : ''
+                }${launch.model && launch.effort ? ` --effort ${shellQuote(launch.effort)}` : ''} --focus --json`,
                 60_000
               )
               let result: OrcaLaunchResult | undefined
@@ -1889,7 +1940,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           await saveJob(job, run.runId)
         } catch (error) {
           // The run exists and tasks are materialized; a failed launch leaves it to the panel.
-          job.error = `координатор не поднялся: ${causeOf(error)}. Ран готов, водитель поднимается вручную: открой ${coordinator?.agent ?? input.agent} в ворктри рана и дай ему две команды — (1) orca orchestration run-use --id ${run.runId} --json  (2) прочитай ${briefRelPath(run.runId)} и веди флоу по нему`
+          job.error = `координатор не поднялся: ${causeOf(error)}. Ран готов, водитель поднимается вручную: открой ${launch.agent} в ворктри рана и дай ему две команды — (1) orca orchestration run-use --id ${run.runId} --json  (2) прочитай ${briefRelPath(run.runId)} и веди флоу по нему`
           await saveJob(job, run.runId)
         }
         job.step = 'done'

@@ -565,7 +565,7 @@ test('template.instantiate создаёт Run, задачи и гейты бар
       objective: 'цель X',
       baseBranch: null,
       worktreeName: 'demo-wt',
-      agent: 'claude'
+      agent: ''
     })
     let job = null as null | { status: string; runId: string | null; error: string | null }
     for (let i = 0; i < 60; i++) {
@@ -674,7 +674,7 @@ test('проект без своих карточек: воркеров даёт
     assert.deepEqual([...(tpl.libraryWorkers ?? [])].sort(), ['committer', 'planner', 'researcher', 'reviewer', 'tester'], 'подмена видна: панель назовёт воркеров из библиотеки')
     const { jobId } = await worker.request('template.instantiate', {
       source: 'project', projectPath: PROJECT, templateId: 'demo',
-      objective: 'цель Y', baseBranch: null, worktreeName: 'no-cards-wt', agent: 'claude'
+      objective: 'цель Y', baseBranch: null, worktreeName: 'no-cards-wt', agent: ''
     })
     let job: any = null
     for (let i = 0; i < 60; i++) {
@@ -710,7 +710,7 @@ test('новый ран поднимает координатора-агента
   withWorker(async (worker, host) => {
     const { jobId } = await worker.request('template.instantiate', {
       source: 'library', projectPath: null, templateId: 'demo',
-      objective: 'цель Y', baseBranch: null, worktreeName: 'demo-wt', agent: 'claude'
+      objective: 'цель Y', baseBranch: null, worktreeName: 'demo-wt', agent: ''
     })
     let job = null
     for (let i = 0; i < 60; i++) {
@@ -787,12 +787,14 @@ test('запуск координатора: два голых шелла под
 /** Поднимает демо-ран из библиотеки на заданных карточках (поверх базовых), ждёт окончания job. */
 function raiseDemo(
   fn: (r: { job: any; worker: Awaited<ReturnType<typeof mountWorker>>; host: MockHost }) => Promise<void>,
-  scene: { workers?: Record<string, string>; dropWorkers?: string[]; worktreeName?: string; launchAnswers?: string[]; terminals?: string } = {}
+  scene: { workers?: Record<string, string>; dropWorkers?: string[]; worktreeName?: string; launchAnswers?: string[]; terminals?: string; agent?: string; raiseModel?: string; settings?: Record<string, unknown> } = {}
 ): Promise<void> {
   return withWorker(async (worker, host) => {
+    // agent '' — форма не тронута: координатор по карточке (так шлёт панель с вариантом «по карточке»).
     const { jobId } = await worker.request('template.instantiate', {
       source: 'library', projectPath: null, templateId: 'demo',
-      objective: 'цель Y', baseBranch: null, worktreeName: scene.worktreeName ?? 'demo-wt', agent: 'claude'
+      objective: 'цель Y', baseBranch: null, worktreeName: scene.worktreeName ?? 'demo-wt', agent: scene.agent ?? '',
+      raiseModel: scene.raiseModel ?? ''
     })
     let job = null
     for (let i = 0; i < 60; i++) {
@@ -811,6 +813,54 @@ function briefOf(command: string): string {
 }
 
 const GENERAL_COORDINATOR = 'agent: claude\nmodel: opus\neffort: xhigh\nprompt: |\n  GENERAL-CARD-RULE\n'
+
+test('coordinatorLaunch: явный выбор в форме сильнее карточки координатора', () => {
+  const card = { agent: 'claude', model: 'opus', effort: 'xhigh' }
+  assert.deepEqual(main.coordinatorLaunch(card, '', '', 'codex'), { agent: 'claude', model: 'opus', effort: 'xhigh', source: 'card' }, 'форма не тронута — карточка целиком')
+  assert.deepEqual(main.coordinatorLaunch(card, 'antigravity', 'gemini-4-neon', 'codex'), { agent: 'antigravity', model: 'gemini-4-neon', effort: null, source: 'form' }, 'агент и модель из формы; effort карточки к ним не приделываем')
+  assert.deepEqual(main.coordinatorLaunch(card, 'antigravity', '', 'codex'), { agent: 'antigravity', model: null, effort: null, source: 'form' }, 'агент из формы — модель своя у агента')
+  assert.deepEqual(main.coordinatorLaunch(card, 'claude', '', 'codex'), { agent: 'claude', model: null, effort: null, source: 'form' }, 'явный агент значит «модель агента», даже если агент совпал с карточкой')
+  assert.deepEqual(main.coordinatorLaunch(card, 'claude', 'sonnet', 'codex'), { agent: 'claude', model: 'sonnet', effort: null, source: 'form' }, 'своя модель — без effort карточки')
+  assert.deepEqual(main.coordinatorLaunch(card, 'claude', 'opus', 'codex'), { agent: 'claude', model: 'opus', effort: 'xhigh', source: 'form' }, 'та же пара агент + модель — effort карточки подходит')
+  assert.deepEqual(main.coordinatorLaunch(undefined, '', '', 'codex'), { agent: 'codex', model: null, effort: null, source: 'default' }, 'ни карточки, ни выбора — агент по умолчанию из настроек')
+  assert.deepEqual(main.coordinatorLaunch({ agent: 'codex', model: null, effort: 'high' }, '', '', 'claude'), { agent: 'codex', model: null, effort: null, source: 'card' }, 'effort без модели не едет')
+})
+
+test('форма сильнее карточки: antigravity + неон в форме — координатор на antigravity, а не claude·opus', () =>
+  raiseDemo(async ({ host, worker }) => {
+    const launch = spawned().find((c) => c.includes('orca agent launch')) ?? ''
+    assert.ok(launch.includes("--agent 'antigravity'"), 'координатор — агент из формы')
+    assert.ok(launch.includes("--model 'gemini-4-neon'"), 'модель — из формы')
+    assert.ok(!launch.includes('--effort'), 'effort карточки (xhigh для opus) к другому агенту не едет')
+    const auto = (host.data().storage['auto.run_2'] ?? {}) as { coordinator?: unknown; tasks: Record<string, { stepId: string; agent: string; model: string | null }> }
+    assert.deepEqual(auto.coordinator, { agent: 'antigravity', model: 'gemini-4-neon', effort: null, source: 'form' }, 'записано, кем ведётся ран')
+    // Модель из формы — запасная только для шагов ТОГО ЖЕ агента без своей модели.
+    assert.equal(Object.values(auto.tasks).find((t) => t.stepId === 'plan')?.model, 'gemini-4-neon', 'шаг на antigravity без модели взял модель формы')
+    assert.equal(Object.values(auto.tasks).find((t) => t.stepId === 'review')?.model, null, 'шаг на claude чужую модель не получил')
+    const snap = await worker.request('state.get', { runId: 'run_2' })
+    assert.deepEqual(snap.pilot?.coordinator, { agent: 'antigravity', model: 'gemini-4-neon', effort: null, source: 'form' }, 'панель видит в ране, кем он ведётся')
+  }, {
+    workers: { coordinator: GENERAL_COORDINATOR, planner: 'agent: antigravity\nspec: PLAN SPEC\n' },
+    agent: 'antigravity', raiseModel: 'gemini-4-neon'
+  }))
+
+test('явный агент без модели — координатор на модели агента по умолчанию, не на карточной', () =>
+  raiseDemo(async () => {
+    const launch = spawned().find((c) => c.includes('orca agent launch')) ?? ''
+    assert.ok(launch.includes("--agent 'claude'") && !launch.includes('--model') && !launch.includes('--effort'), 'агент выбран явно — модель и effort карточки не подставляются')
+  }, { workers: { coordinator: GENERAL_COORDINATOR }, agent: 'claude' }))
+
+test('нет карточки и выбора — координатор на агенте по умолчанию из настроек', () =>
+  raiseDemo(async () => {
+    const launch = spawned().find((c) => c.includes('orca agent launch')) ?? ''
+    assert.ok(launch.includes("--agent 'codex'"), 'агент по умолчанию из настроек плагина')
+  }, { dropWorkers: ['coordinator'], settings: { defaultAgent: 'codex' } }))
+
+test('template.list отдаёт карточку координатора шаблона — панель подписывает ею «по карточке»', () =>
+  withWorker(async (worker) => {
+    const listed = await worker.request('template.list', { source: 'library', projectPath: null })
+    assert.deepEqual(listed.templates.find((t) => t.id === 'demo')?.coordinator, { slug: 'coordinator-demo', agent: 'codex', model: 'gpt-5', effort: 'high' })
+  }, { workers: { coordinator: GENERAL_COORDINATOR, 'coordinator-demo': 'agent: codex\nmodel: gpt-5\neffort: high\n' } }))
 
 /** Команды записи брифа рана. Фильтр — по форме команды, а не по одному имени файла: путь к брифу
  *  назван и в самом брифе, поэтому команда запуска координатора тоже содержит это имя. */
@@ -1180,7 +1230,7 @@ async function raiseInTemp(
       const job = async (): Promise<any> => {
         const { jobId } = await worker.request('template.instantiate', {
           source: 'library', projectPath: real, templateId: 'demo',
-          objective: 'цель Z', baseBranch: null, worktreeName: 'demo-wt', agent: 'claude'
+          objective: 'цель Z', baseBranch: null, worktreeName: 'demo-wt', agent: ''
         })
         let j = null
         for (let i = 0; i < 60; i++) {
@@ -1252,7 +1302,7 @@ test('подъём рана: два рана в одном воркспейсе 
     for (const runId of ids) {
       const { jobId } = await worker.request('template.instantiate', {
         source: 'library', projectPath: null, templateId: 'demo',
-        objective: `цель ${runId}`, baseBranch: null, worktreeName: 'demo-wt', agent: 'claude'
+        objective: `цель ${runId}`, baseBranch: null, worktreeName: 'demo-wt', agent: ''
       })
       let job = null
       for (let i = 0; i < 60; i++) {

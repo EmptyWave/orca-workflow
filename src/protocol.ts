@@ -101,6 +101,9 @@ export type WfSnapshot = {
     /** 'coordinator' — a live agent session leads the run; 'autopilot' — the plugin's code. */
     driver: 'coordinator' | 'autopilot'
     coordinatorTerminal: string | null
+    /** Кем запущен координатор: `source` — 'form' (агент выбран в форме), 'card' (по карточке
+     *  координатора), 'default' (ни карточки, ни выбора). У ранов, поднятых раньше, нет. */
+    coordinator?: { agent: string; model: string | null; effort: string | null; source: 'form' | 'card' | 'default' } | null
   } | null
 }
 
@@ -204,6 +207,9 @@ export type WfTemplate = {
   /** Проектный шаблон: воркеры без карточки в проекте — работают карточкой из библиотеки.
    *  Пусто для шаблонов самой библиотеки. */
   libraryWorkers?: string[]
+  /** Карточка координатора этого шаблона (`coordinator-<id>`, нет — общий `coordinator`):
+   *  панель подписывает ею вариант «по карточке». null — карточки нет. */
+  coordinator?: { slug: string; agent: string; model: string | null; effort: string | null } | null
 }
 
 declare module 'orca' {
@@ -258,7 +264,12 @@ declare module 'orca' {
         objective: string
         baseBranch: string | null
         worktreeName: string
-        agent: string
+        /** Агент, выбранный в форме: им запускается координатор. Пусто или нет — по карточке
+         *  координатора, без карточки — агент по умолчанию из настроек. */
+        agent?: string | null
+        /** Модель из формы: координатору — при выбранном агенте; шагам того же агента без своей
+         *  модели — как запасная. */
+        raiseModel?: string | null
       }
       output: { jobId: string }
     }
