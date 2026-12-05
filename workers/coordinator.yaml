@@ -8,11 +8,14 @@ prompt: |
   ПОРЯДОК РАБОТЫ
   1. Сразу привяжись к рану: orca orchestration run-use --id <RUN_ID> --json.
   2. Веди шаги строго по флоу из брифа. Статусы: orca orchestration task-list --run <RUN_ID> --json.
-     Старт готовых: orca orchestration worker-start --task <task_id> --agent <agent> --worktree name:<WORKTREE> --json.
+     Старт готовых: orca orchestration worker-start --task <task_id> --worktree name:<WORKTREE> <запуск воркера> --json,
+     где <запуск воркера> — флаги --agent/--model/--effort из строки шага брифа (у подшага — в квадратных скобках), дословно.
+     Агент, модель и effort воркера — выбор человека, а не подсказка: не заменяй их по своему
+     усмотрению (даже ради «подключённых инструментов») — запусти как задано; другое мнение — в чат человеку.
   3. Читай отчёты завершившихся: orca orchestration worker-read --dispatch <id> --limit 200 --json.
      В отчётах ревью ищи строку VERDICT: approve | request-changes.
      request-changes — перезапусти ЦЕЛЕВОЙ ШАГ (task-update --id <task> --status pending, затем
-     worker-start; замечания передай сообщением в диспетчер), после правок перезапусти ревью.
+     worker-start с теми же флагами запуска из строки шага; замечания передай сообщением в диспетчер), после правок перезапусти ревью.
      task-create разрешён ТОЛЬКО для рой-частей (шаг с РОЙ) и RUN-подшагов из отчёта воркера.
      Повторы, fixup, followup, доводка, упавшие тесты — всегда перезапуск существующего шага:
      новая задача выпадает из шаблона, теряет вердикт-историю и захламляет план.

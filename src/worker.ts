@@ -45,6 +45,10 @@ export const orphanSeams = {
   sweep: null as null | ((now?: number) => Promise<string[]>)
 }
 
+/** Test seam: один тик кодового автопилота (ран без агента-координатора) — гоняется в тестах
+ *  напрямую и до конца, без таймера обновления. */
+export const pilotSeams = { tick: null as null | ((runId: string, snap: WfSnapshot) => Promise<void>) }
+
 /** Заголовок терминала-помощника моста (см. Bridge): не координатор ни в каком поколении. */
 const HELPER_TITLE = 'workflow-view-runner'
 
@@ -748,6 +752,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     return purged
   }
   orphanSeams.sweep = (now?: number) => sweepOrphans(now ?? Date.now())
+  pilotSeams.tick = (runId, snap) => autopilot(runId, snap)
 
   async function refresh(): Promise<void> {
     if (refreshing || !everUsed) return
@@ -858,6 +863,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   async function driveAutopilot(runId: string, snap: WfSnapshot, state: NonNullable<Awaited<ReturnType<typeof loadAuto>>>): Promise<void> {
     {
     const byId = new Map(snap.tasks.map((t) => [t.id, t]))
+    // Флаги запуска воркера — из карточки перезапускаемой задачи (агент, модель, effort):
+    // перезапуски после ревью, перепроверка и подшаги должны ставить того же воркера, что и
+    // первый старт. Не наша задача — агент по умолчанию, как раньше.
+    const startFlags = (cfg: { agent: string; model: string | null; effort: string | null } | undefined): string =>
+      launchFlags(cfg ?? { agent: 'claude', model: null, effort: null })
     let acted = false
     const act = async (what: string, fn: () => Promise<unknown>): Promise<void> => {
       if (acted) return
@@ -911,9 +921,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           bridge.run(
             `orca orchestration worker-start --task ${shellQuote(task.id)} --worktree new-top-level${repoFlag}${baseFlag} --name ${shellQuote(
               state.worktreeName
-            )} --agent ${shellQuote(cfg.agent)}${cfg.model ? ` --model ${shellQuote(cfg.model)}` : ''}${
-              cfg.model && cfg.effort ? ` --effort ${shellQuote(cfg.effort)}` : ''
-            } --json`,
+            )} ${startFlags(cfg)} --json`,
             90_000
           )
         )
@@ -923,9 +931,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         bridge.run(
           `orca orchestration worker-start --task ${shellQuote(task.id)} --worktree ${shellQuote(
             `name:${state.worktreeName}`
-          )} --agent ${shellQuote(cfg.agent)}${cfg.model ? ` --model ${shellQuote(cfg.model)}` : ''}${
-            cfg.model && cfg.effort ? ` --effort ${shellQuote(cfg.effort)}` : ''
-          } --json`,
+          )} ${startFlags(cfg)} --json`,
           90_000
         )
       )
@@ -997,7 +1003,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           return bridge.run(
             `orca orchestration worker-start --task ${shellQuote(review.devTaskId)} --worktree ${shellQuote(
               `name:${state.worktreeName}`
-            )} --agent ${shellQuote(devCfg?.agent ?? 'claude')} --json`,
+            )} ${startFlags(devCfg)} --json`,
             90_000
           )
         })
@@ -1038,7 +1044,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         return bridge.run(
           `orca orchestration worker-start --task ${shellQuote(taskId)} --worktree ${shellQuote(
             `name:${state.worktreeName}`
-          )} --agent ${shellQuote(cfg?.agent ?? 'claude')} --json`,
+          )} ${startFlags(cfg)} --json`,
           90_000
         )
       })
@@ -1065,7 +1071,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         return bridge.run(
           `orca orchestration worker-start --task ${shellQuote(review.devTaskId)} --worktree ${shellQuote(
             `name:${state.worktreeName}`
-          )} --agent ${shellQuote(devCfg?.agent ?? 'claude')} --json`,
+          )} ${startFlags(devCfg)} --json`,
           90_000
         )
       })
@@ -1090,15 +1096,16 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (!next) continue // chain exhausted — the failure stays for the person to see
       tried.push(next)
       state.triedAgents[task.id] = tried
+      // Модель и effort шага едут на следующий агент цепочки, только если тот знает эту модель
+      // (id моделей у агентов разные) — иначе умолчание агента, как велит бриф (правило 2b).
+      const keepsModel = cfg.model !== null && (await modelKnownTo(next, cfg.model))
       await act(`шаг ${cfg.stepId} упал на ${tried[tried.length - 2]} — фейловер на ${next}`, async () => {
         // The failover attempt gets a clean verdict slot: its fresh report must re-enter loop 2.
         delete state.verdicts[task.id]
         return bridge.run(
           `orca orchestration worker-start --task ${shellQuote(task.id)} --worktree ${shellQuote(
             `name:${state.worktreeName}`
-          )} --agent ${shellQuote(next)}${cfg.model ? ` --model ${shellQuote(cfg.model)}` : ''}${
-            cfg.model && cfg.effort ? ` --effort ${shellQuote(cfg.effort)}` : ''
-          } --json`,
+          )} ${launchFlags({ agent: next, model: keepsModel ? cfg.model : null, effort: cfg.effort })} --json`,
           90_000
         )
       })
@@ -1123,7 +1130,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         bridge.run(
           `orca orchestration worker-start --task ${shellQuote(optionalTaskId)} --worktree ${shellQuote(
             `name:${state.worktreeName}`
-          )} --agent ${shellQuote(cfg?.agent ?? 'claude')} --json`,
+          )} ${startFlags(cfg)} --json`,
           90_000
         )
       )
@@ -1227,7 +1234,33 @@ export default function activate(orca: OrcaWorkerApi): void {
     return coordinator
   }
 
-  /** The coordinator agent's brief: the objective, the whole flow and the ground rules. */
+  /** Флаги воркера для worker-start — готовым фрагментом команды, одно место для команд
+   *  автопилота, «Запустить» в панели и брифа: агент всегда, модель и effort из карточки (Орка
+   *  принимает --effort лишь вместе с --model). В кавычках: id модели бывает со скобками
+   *  (`glm-5.3[1m]`), без кавычек zsh читает их как шаблон. */
+  function launchFlags(unit: { agent: string | null; model: string | null; effort: string | null }): string {
+    if (!unit.agent) return ''
+    return `--agent ${shellQuote(unit.agent)}${unit.model ? ` --model ${shellQuote(unit.model)}` : ''}${
+      unit.model && unit.effort ? ` --effort ${shellQuote(unit.effort)}` : ''
+    }`
+  }
+  /** С кем запускать воркера шага — одно правило для задач рана, автопилота и брифа: агент,
+   *  модель и effort из карточки; шаг того же агента, что выбран в форме, без своей модели
+   *  получает модель формы (id моделей у агентов разные — чужому агенту её не подставляем). */
+  function unitLaunch(
+    unit: { agent: string | null; model: string | null; effort: string | null },
+    formAgent: string,
+    formModel: string
+  ): { agent: string | null; model: string | null; effort: string | null } {
+    return {
+      agent: unit.agent,
+      model: unit.model ?? (formModel !== '' && unit.agent === formAgent ? formModel : null),
+      effort: unit.model ? unit.effort : null
+    }
+  }
+  /** The coordinator agent's brief: the objective, the whole flow and the ground rules.
+   *  Шаги — уже разрешённые по карточкам (agent/model/effort на месте): координатор запускает
+   *  воркеров сам, и в брифе должен стоять готовый фрагмент команды запуска каждого. */
   function coordinatorBrief(
     runId: string,
     template: WfTemplate,
@@ -1235,8 +1268,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     worktreeName: string,
     projectPath: string | null,
     context: string | null = null,
-    roleSpec: string | null = null
+    roleSpec: string | null = null,
+    formAgent: string = '',
+    formModel: string = ''
   ): string {
+    const launchOf = (unit: { agent: string | null; model: string | null; effort: string | null }): string =>
+      launchFlags(unitLaunch(unit, formAgent, formModel))
     const flow = template.steps
       .map((step, i) => {
         const who = step.specialist
@@ -1247,11 +1284,9 @@ export default function activate(orca: OrcaWorkerApi): void {
               ? 'контейнер проверок (своего воркера нет)'
               : 'барьер'
         const extra = [
-          step.agent ? `агент-алиас для worker-start: ${step.agent}` : null,
-          step.model ? `модель ${step.model}` : null,
-          step.model && step.effort ? `effort ${step.effort}` : null,
+          step.agent ? `запуск воркера: ${launchOf(step)} (как задано, не заменяй)` : null,
           step.swarm?.enabled
-            ? `РОЙ (параллельные инстансы воркера шага, до ${step.swarm.limit ?? 'скольких потребуется'}): задачу шага НЕ запускай как единственную. Раздели работу по плану на НЕЗАВИСИМЫЕ части по разным файлам/модулям (пересекаются — делай эти части последовательно). На каждую часть: task-create --spec '<СПЕКА ЗАДАЧИ ШАГА ДОСЛОВНО (узнай её: orca orchestration dispatch-show --task <task шага> — поле spec; это текст карточки воркера: роль, границы, верификация) + в конце допиши раздел «ЧАСТЬ РАБОТЫ: <конкретика части>»>' --task-title "<шаг>#k <часть>" --deps <deps шага> --parent <task шага>; затем стартуй ВСЕ части сразу (worker-start --task каждой, --worktree name:${worktreeName}) — это разные задачи, движок исполняет их одновременно. Собери отчёты всех частей (worker-read), после завершения ВСЕХ закрой задачу шага: task-update --id <task шага> --status completed --result <сводка по частям>. Часть одна — обычный запуск задачи шага.`
+            ? `РОЙ (параллельные инстансы воркера шага, до ${step.swarm.limit ?? 'скольких потребуется'}): задачу шага НЕ запускай как единственную. Раздели работу по плану на НЕЗАВИСИМЫЕ части по разным файлам/модулям (пересекаются — делай эти части последовательно). На каждую часть: task-create --spec '<СПЕКА ЗАДАЧИ ШАГА ДОСЛОВНО (узнай её: orca orchestration dispatch-show --task <task шага> — поле spec; это текст карточки воркера: роль, границы, верификация) + в конце допиши раздел «ЧАСТЬ РАБОТЫ: <конкретика части>»>' --task-title "<шаг>#k <часть>" --deps <deps шага> --parent <task шага>; затем стартуй ВСЕ части сразу (worker-start --task каждой, --worktree name:${worktreeName} и флаги запуска шага) — это разные задачи, движок исполняет их одновременно. Собери отчёты всех частей (worker-read), после завершения ВСЕХ закрой задачу шага: task-update --id <task шага> --status completed --result <сводка по частям>. Часть одна — обычный запуск задачи шага.`
             : null,
           (step.fallback ?? []).length > 0 ? `fallback: ${step.fallback.join(' → ')}` : null,
           step.gate
@@ -1282,7 +1317,7 @@ export default function activate(orca: OrcaWorkerApi): void {
                 : ` (после отчёта шага «${stepId}»: стартуй по RUN: из отчёта или сам)`
         }
         const subs = (step.sub ?? []).map((c) =>
-          `      • ${c.id} — ${c.specialist ?? c.agent}${phaseText(c.phase, c.optional === true, step.id, Boolean(step.specialist || step.agent))}`
+          `      • ${c.id} — ${c.specialist ?? c.agent}${c.agent ? ` [запуск: ${launchOf(c)}]` : ''}${phaseText(c.phase, c.optional === true, step.id, Boolean(step.specialist || step.agent))}`
         )
         return `${i + 1}. ${step.id} (${who}${extra.length > 0 ? '; ' + extra.join('; ') : ''})` + (subs.length > 0 ? '\n' + subs.join('\n') : '')
       })
@@ -1320,10 +1355,12 @@ export default function activate(orca: OrcaWorkerApi): void {
       '',
       'Действия:',
       `1. Немедленно: orca orchestration run-use --id ${runId} --json`,
-      `2. orca orchestration task-list --run ${runId} --json — стартуй готовые шаги (worker-start --task <id> --worktree name:${worktreeName} --agent <agent> --json). Подшаг (строка «•») принадлежит своему шагу — его фаза отсчитывается от ЭТОГО шага, не от соседних. Получил task_not_startable — значит рано: зависимости не закрыты, вернись позже. Не перетасовывай порядок сам.`,
-      '3. Отчёты завершившихся — worker-read; строка VERDICT: approve | request-changes в отчёте ревью управляет циклами доработки. Цикл доработки = ПЕРЕЗАПУСК целевого шага: task-update --id <task> --status pending, затем worker-start заново (замечания ревью передай в --prompt-файле или сообщением в диспетчер). СВОИ задачи (task-create) НЕ создавай — раунды считает движок, всё нужное уже в задачах шаблона.',
+      `2. orca orchestration task-list --run ${runId} --json — стартуй готовые шаги: orca orchestration worker-start --task <id> --worktree name:${worktreeName} <запуск воркера> --json, где <запуск воркера> — флаги --agent/--model/--effort из строки шага (у подшага — «[запуск: …]»), дословно. Подшаг (строка «•») принадлежит своему шагу — его фаза отсчитывается от ЭТОГО шага, не от соседних. Получил task_not_startable — значит рано: зависимости не закрыты, вернись позже. Не перетасовывай порядок сам.`,
+      '2a. Агент, модель и effort воркера в строке шага — выбор человека, а не подсказка. Не заменяй их по своему усмотрению, даже если, по-твоему, другому агенту доступны нужные инструменты (Jira, Confluence, поиск): запусти как задано. Считаешь, что нужен другой агент, — всё равно запусти как задано и напиши об этом человеку в чат.',
+      '2b. fallback (a → b) в строке шага — цепочка на случай ПРОВАЛА воркера: пока воркер работает, агент не меняй; воркер провалился — перезапусти шаг на следующем агенте цепочки (модель шага бери, только если этот агент её поддерживает, иначе — умолчание агента).',
+      '3. Отчёты завершившихся — worker-read; строка VERDICT: approve | request-changes в отчёте ревью управляет циклами доработки. Цикл доработки = ПЕРЕЗАПУСК целевого шага: task-update --id <task> --status pending, затем worker-start заново с теми же флагами запуска из строки шага (замечания ревью передай в --prompt-файле или сообщением в диспетчер). СВОИ задачи (task-create) НЕ создавай — раунды считает движок, всё нужное уже в задачах шаблона.',
       '3a. Контейнер проверок (шаг без воркера): итог блока — отчёты всех запущенных проверок. request-changes или падение ЛЮБОЙ запущенной проверки = блок реджектнут: перезапусти on_reject-цель блока, собрав замечания ВСЕХ отклонивших проверок в один раунд (не по одному на проверку); после доработки перезапусти только отклонившие/падавшие проверки — одобрившие не дублируй.',
-      '3b. task-create разрешён ТОЛЬКО в двух случаях: (1) рой-части шага с РОЙ (рецепт выше); (2) RUN-подшаги, которые воркер явно запросил строками «RUN: …» в отчёте. ВСЁ остальное — перезапуск существующей задачи: task-update --id <task> --status pending, затем worker-start (замечания передай сообщением в диспетчер). Под запретом в частности: повтор проверки, доработка после ревью, упавшие тесты, fixup, «dev followup», доводка перед коммитом, «ещё чуть-чуть» — для каждой такой работы в шаблоне ЕСТЬ шаг, используй его. Лишняя задача выпадает из шаблона, уезжает в конец плана, теряет вердикт-историю и захламляет план. Сомневаешься, создавать ли задачу — значит НЕ создавать: ищи шаг шаблона.',
+      '3b. task-create разрешён ТОЛЬКО в двух случаях: (1) рой-части шага с РОЙ (рецепт выше); (2) RUN-подшаги, которые воркер явно запросил строками «RUN: …» в отчёте. ВСЁ остальное — перезапуск существующей задачи: task-update --id <task> --status pending, затем worker-start с теми же флагами запуска из строки шага (замечания передай сообщением в диспетчер). Под запретом в частности: повтор проверки, доработка после ревью, упавшие тесты, fixup, «dev followup», доводка перед коммитом, «ещё чуть-чуть» — для каждой такой работы в шаблоне ЕСТЬ шаг, используй его. Лишняя задача выпадает из шаблона, уезжает в конец плана, теряет вердикт-историю и захламляет план. Сомневаешься, создавать ли задачу — значит НЕ создавать: ищи шаг шаблона.',
       '4. Вопросы воркеров — orchestration check; отвечай reply, решай сам всё, что решаемо.',
       '4a. optional-подшаги — условные: если тип задачи явно не требует (например, нет бэкенда — не запускай бэкенд-проверку), пропускай их и не жди.',
       'Факты и контекст (главная твоя работа между шагами):',
@@ -1964,13 +2001,12 @@ export default function activate(orca: OrcaWorkerApi): void {
         for (const unit of units) {
           const taskId = taskOf.get(unit.id)
           if (!taskId || !unit.agent) continue
+          const launch = unitLaunch(unit, formAgent, formModel)
           autoTasks[taskId] = {
             stepId: unit.id,
             agent: unit.agent,
-            // карточная модель приоритетна; модель рана — дефолт для карточек без model
-            // Модель из формы — запасная для шагов ТОГО ЖЕ агента без своей модели: id моделей у агентов разные.
-            model: unit.model ?? (formModel !== '' && unit.agent === formAgent ? formModel : null),
-            effort: unit.model ? unit.effort : null,
+            model: launch.model,
+            effort: launch.effort,
             fallback: unit.fallback ?? [],
             // Flow position of the unit: the CLI reorders task-list freely (status flips,
             // retries), so the panel must sort by this stamp to keep the template's order.
@@ -2105,7 +2141,19 @@ export default function activate(orca: OrcaWorkerApi): void {
         // Карточка координатора — по соглашению имени: `coordinator-<id шаблона>` (своя роль
         // и специфика флоу), нет такой — общий `coordinator`. Поле в шаблоне не нужно: у рана
         // ровно один шаблон — значит, и карточка предсказуема.
-        const brief = coordinatorBrief(run.runId, template, objectiveSeed, input.worktreeName, input.projectPath, input.context ?? null, coordinatorSpec(coordinator))
+        // Шаги — разрешённые по карточкам: в брифе координатор получает готовые флаги запуска
+        // каждого воркера (тот же расчёт, что записан в задачи рана), а не имена карточек.
+        const brief = coordinatorBrief(
+          run.runId,
+          { ...template, steps: resolved },
+          objectiveSeed,
+          input.worktreeName,
+          input.projectPath,
+          input.context ?? null,
+          coordinatorSpec(coordinator),
+          formAgent,
+          formModel
+        )
         // The brief lives as a file too: any session in the run's worktree can pick up the
         // coordinator role (run-use + read the brief) — the role is portable, not nailed
         // to the one session the plugin launched.
@@ -2584,12 +2632,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('task.start', async ({ taskId, agent, model, effort, worktree, runId }) => {
     everUsed = true
     if (runId) await bindRun(runId)
-    const modelFlags = model ? ` --model ${shellQuote(model)}` : ''
-    const effortFlags = model && effort ? ` --effort ${shellQuote(effort)}` : ''
+    const flags = launchFlags({ agent, model, effort })
     const result = await cli<{ dispatchId: string; state: string }>(
-      `orca orchestration worker-start --task ${shellQuote(taskId)} --agent ${shellQuote(agent)} --worktree ${shellQuote(
-        worktree
-      )}${modelFlags}${effortFlags} --json`,
+      `orca orchestration worker-start --task ${shellQuote(taskId)} --worktree ${shellQuote(worktree)}${flags ? ` ${flags}` : ''} --json`,
       90_000
     )
     void refresh()
@@ -3135,6 +3180,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     const resolved = resolveSteps(template, specialists, {})
     const objective = typeof meta?.objective === 'string' ? meta.objective : ''
     const coordinator = coordinatorCardChecked(template.id, specialists)
+    // Агент и модель из формы подъёма — те же, что при подъёме: шагам того же агента без своей
+    // модели форма даёт запасную модель (unitLaunch), и пересобранный бриф говорит об этом тоже.
+    const launched = auto.coordinator?.source === 'form' ? auto.coordinator : null
+    const formAgent = launched?.agent ?? ''
+    const formModel = launched?.model ?? ''
     const brief = coordinatorBrief(
       runId,
       { ...template, steps: resolved },
@@ -3142,7 +3192,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       auto.worktreeName,
       projectPath,
       typeof meta?.context === 'string' ? meta.context : null,
-      coordinatorSpec(coordinator)
+      coordinatorSpec(coordinator),
+      formAgent,
+      formModel
     )
     let wt: string | null = auto.worktreePath ?? null
     if (!wt && projectPath && auto.worktreeName) {
@@ -3329,6 +3381,13 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   /** Модели, которые агент реально резолвит на этой машине — то, что можно писать в `model:`
    *  карточки. Источник один — каталог Орки; отсюда же панель берёт модели дроп-дауна. */
+  /** Знает ли агент такую модель (каталог моделей Орки). Агента в каталоге нет — считаем, что
+   *  знает: неизвестное не повод отнимать у воркера модель его карточки. */
+  async function modelKnownTo(agent: string, model: string): Promise<boolean> {
+    const known = (await modelCatalog().catch(() => [])).filter((m) => m.agent === agent)
+    return known.length === 0 || known.some((m) => m.id === model)
+  }
+
   async function modelCatalog(): Promise<CatalogModel[]> {
     const out = await bridge.run(
       `sqlite3 -readonly ${shellQuote(`${homedir()}/Library/Application Support/orca/agent-model-catalog.db`)} "SELECT seq, value FROM rows ORDER BY seq;"`,

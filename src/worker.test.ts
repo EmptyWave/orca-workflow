@@ -6,6 +6,7 @@ import { mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as zlib from 'node:zlib'
+import { after } from 'node:test'
 import { spawnHooks } from './bridge'
 
 const TEMPLATE_YAML = `id: demo
@@ -390,10 +391,30 @@ async function withWorker(
   } finally {
     await worker.deactivate()
     await new Promise((resolve) => setTimeout(resolve, 60))
-    spawnHooks.exec = null
+    // Не null: поздняя цепочка остановленного воркера (уборка брошенных ранов, автопилот) не должна
+    // доходить до настоящей Орки и настоящего sqlite — иначе тест молча делает это на машине автора.
+    spawnHooks.exec = leakedSpawn
     Object.assign(main.librarySeams, realSeams)
   }
 }
+
+/** Команды, пришедшие в мост после остановки воркера теста. Ненулевой список — провал набора. */
+const leaks: string[] = []
+const leakedSpawn = async (command: string): Promise<string> => {
+  leaks.push(command)
+  throw new Error(`команда после остановки воркера: ${command.slice(0, 120)}`)
+}
+
+after(() => {
+  if (leaks.length === 0) return
+  const kinds = new Map<string, number>()
+  for (const command of leaks) {
+    const kind = command.slice(0, 70)
+    kinds.set(kind, (kinds.get(kind) ?? 0) + 1)
+  }
+  console.error(`утечки команд после deactivate (${leaks.length}):\n${[...kinds].map(([kind, n]) => `  ${n}× ${kind}`).join('\n')}`)
+  assert.fail('команды остановленного воркера дошли бы до настоящей Орки')
+})
 
 /** Строка каталога в формате свежей Орки: `z1:` + zstd в base64 (так лежат записи с Orca ≥ 1.4.287). */
 const z1row = (doc: unknown): string => `z1:${zlib.zstdCompressSync(Buffer.from(JSON.stringify(doc), 'utf8')).toString('base64')}`
@@ -1445,6 +1466,170 @@ test('бриф: на гейте — спросить и закончить хо�
     assert.ok(brief.includes('Гейт решён человеком') && brief.includes('Человек перезапустил шаг'), 'письма из панели — известный протокол')
     assert.ok(brief.includes('run_required') && brief.includes('consumer_fenced') && brief.includes('run-use --id run_2'), 'восстановление, если ран отвязался')
   }))
+
+// ---- с кем запускать воркера: карточка шага — агент, модель, effort -----------------------------
+// Координатор рана YCLYT-217 запустил ресёрч на claude («у него подключены Jira и Confluence»),
+// хотя карточки задавали antigravity · gemini-4-neon: в брифе агент назывался «алиасом», шаблон
+// команды нёс один --agent, и что модель с effort вообще куда-то передаются, было несказано.
+
+test('бриф называет запуск каждого воркера флагами его карточки — агент, модель, effort — и велит их не заменять', () =>
+  raiseDemo(async ({ job }) => {
+    assert.equal(job.status, 'done', job.error ?? '')
+    const brief = briefOf(briefWrites('run_2')[0] ?? '')
+    assert.ok(brief.includes("1. plan (воркер planner; запуск воркера: --agent 'antigravity' --model 'gemini-4-neon' --effort 'high' (как задано, не заменяй))"), `шаг: агент, модель и effort карточки — готовым фрагментом команды\n${brief}`)
+    assert.ok(brief.includes("• research — researcher [запуск: --agent 'antigravity'] ("), 'подшаг с карточкой без модели: один агент, без --model')
+    assert.ok(brief.includes("• test-api — tester [запуск: --agent 'claude' --model 'cheap-model' --effort 'max']"), 'подшаг: модель и effort из карточки')
+    assert.ok(!brief.includes('--agent claude'), 'флаги в кавычках: id модели бывает со скобками, zsh без кавычек читает их как шаблон')
+    assert.ok(brief.includes('worker-start --task <id> --worktree name:demo-wt <запуск воркера> --json'), 'шаблон команды с местом под флаги шага')
+    assert.ok(brief.includes('2a. Агент, модель и effort воркера в строке шага — выбор человека, а не подсказка.'), 'правило 2a: не заменять')
+    assert.ok(brief.includes('2b. fallback (a → b) в строке шага — цепочка на случай ПРОВАЛА воркера'), 'правило 2b: смысл fallback')
+    assert.ok(brief.includes('worker-start заново с теми же флагами запуска из строки шага'), 'правило 3: цикл доработки — с теми же флагами')
+    assert.ok(brief.includes('затем worker-start с теми же флагами запуска из строки шага'), 'правило 3b: перезапуск — с теми же флагами')
+  }, { workers: {
+    planner: 'agent: antigravity\nmodel: gemini-4-neon\neffort: high\nspec: PLAN SPEC\n',
+    researcher: 'agent: antigravity\nspec: RESEARCH SPEC\n',
+    tester: 'agent: claude\nmodel: cheap-model\neffort: max\nfallback: [zcode, kimi]\nspec: TEST SPEC\n'
+  } }))
+
+/** Форма подъёма — antigravity + gemini-4-neon; карточки: review без модели (тот же агент), tester — со своей. */
+const FORM_FALLBACK_SCENE = {
+  catalogRows: EFFORT_CATALOG, installedAgents: INSTALLED_AGENTS, agent: 'antigravity', raiseModel: 'gemini-4-neon',
+  workers: {
+    reviewer: 'agent: antigravity\nspec: REVIEW SPEC\n',
+    tester: 'agent: antigravity\nmodel: gemini-4-carbon\neffort: high\nspec: TEST SPEC\n'
+  }
+}
+
+test('модель из формы — запасная для шагов того же агента без своей модели: бриф и задачи рана считают одинаково', () =>
+  raiseDemo(async ({ host }) => {
+    const brief = briefOf(briefWrites('run_2')[0] ?? '')
+    assert.ok(brief.includes("2. review (воркер reviewer; запуск воркера: --agent 'antigravity' --model 'gemini-4-neon' (как задано, не заменяй);"), 'карточка без модели, агент из формы — модель формы')
+    assert.ok(brief.includes("1. plan (воркер planner; запуск воркера: --agent 'claude' (как задано, не заменяй))"), 'другой агент — чужую модель не подставляем')
+    assert.ok(brief.includes("• test-api — tester [запуск: --agent 'antigravity' --model 'gemini-4-carbon' --effort 'high']"), 'своя модель карточки сильнее формы')
+    const auto = host.data().storage['auto.run_2'] as { tasks: Record<string, { stepId: string; agent: string; model: string | null; effort: string | null }> }
+    const launchOf = (stepId: string) => {
+      const cfg = Object.values(auto.tasks).find((t) => t.stepId === stepId || t.stepId.endsWith(`/${stepId}`))
+      return cfg && { agent: cfg.agent, model: cfg.model, effort: cfg.effort }
+    }
+    assert.deepEqual(launchOf('plan'), { agent: 'claude', model: null, effort: null })
+    assert.deepEqual(launchOf('review'), { agent: 'antigravity', model: 'gemini-4-neon', effort: null }, 'модель формы, без effort (effort едет только с моделью карточки)')
+    assert.deepEqual(launchOf('test-api'), { agent: 'antigravity', model: 'gemini-4-carbon', effort: 'high' })
+  }, FORM_FALLBACK_SCENE))
+
+test('↻ бриф пересобирается с теми же флагами запуска — и с моделью формы для шагов того же агента', () =>
+  raiseDemo(async ({ worker }) => {
+    const raised = briefOf(briefWrites('run_2')[0] ?? '')
+    await worker.request('run.brief.refresh', { runId: 'run_2' })
+    const refreshed = briefOf(briefWrites('run_2').at(-1) ?? '')
+    const launches = (brief: string): string[] => brief.split('\n').filter((line) => line.includes('[запуск: ') || line.includes('запуск воркера: '))
+    assert.ok(launches(raised).length >= 4, `в брифе подъёма есть флаги запуска\n${raised}`)
+    assert.deepEqual(launches(refreshed), launches(raised), 'пересобранный бриф запускает воркеров так же, как поднятый')
+  }, FORM_FALLBACK_SCENE))
+
+// ---- кодовый автопилот (ран без агента-координатора): перезапуски ставят того же воркера -----------
+
+/** Состояние рана под кодовым автопилотом — сцена докрашивает своё. */
+const pilotState = (over: Record<string, unknown>): Record<string, unknown> => ({
+  worktreeName: 'demo-wt', repoPath: null, baseBranch: null, firstStarted: true,
+  tasks: {}, triedAgents: {}, children: {}, driver: null, coordinatorTerminal: null,
+  reviews: {}, optionals: {}, verdicts: {}, rounds: {}, actions: 0, stopped: null, ...over
+})
+const taskRows = (rows: Array<[id: string, status: string]>): string =>
+  JSON.stringify({ ok: true, result: { tasks: rows.map(([id, status]) => ({ id, title: `${id} ${status}`, status })) } })
+const NOTHING_READY = '{"ok":true,"result":{"tasks":[]}}'
+const NO_GATES = '{"ok":true,"result":{"gates":[]}}'
+const DEV_CARD = { stepId: 'dev', agent: 'antigravity', model: 'gemini-4-neon', effort: 'high', fallback: [] }
+const DEV_FLAGS = "--agent 'antigravity' --model 'gemini-4-neon' --effort 'high' --json"
+const succeeded = (taskId: string): string =>
+  JSON.stringify({ ok: true, result: { workers: [{ dispatchId: `ctx_${taskId}`, taskId, state: 'succeeded', agent: 'claude' }] } })
+const pilotScene = (state: Record<string, unknown>, scene: Record<string, unknown> = {}): Record<string, unknown> => ({
+  storage: { 'auto.run_1': pilotState(state) }, ready: NOTHING_READY, gates: NO_GATES, ...scene
+})
+/** Команды worker-start тика без повторов моста (мутации без отправителя мост повторяет с --from). */
+const starts = (): string[] => spawned().filter((c) => c.includes('worker-start') && !c.includes('--from'))
+/** Один тик автопилота — до конца: снимок рана и обход драйвера, без таймера обновления. */
+const tick = async (worker: Awaited<ReturnType<typeof mountWorker>>): Promise<void> => {
+  await main.pilotSeams.tick!('run_1', await worker.request('state.get', { runId: 'run_1' }))
+}
+
+test('автопилот: ревью отклонило — разработка перезапускается с агентом, моделью и effort её карточки', () =>
+  withWorker(async (worker) => {
+    await tick(worker)
+    assert.deepEqual(starts(), [`orca orchestration worker-start --task 'task_d' --worktree 'name:demo-wt' ${DEV_FLAGS}`])
+  }, pilotScene(
+    { tasks: { task_d: DEV_CARD }, reviews: { task_r: { devTaskId: 'task_d', devStepId: 'dev', maxRounds: 2, source: 'verdict' } } },
+    // Разработка завершена, ревью её отклонило — новый раунд доработки (живую разработку драйвер не перезапускает).
+    { tasks: taskRows([['task_r', 'succeeded'], ['task_d', 'succeeded']]), workerList: succeeded('task_r') }
+  )))
+
+test('автопилот: перепроверка после правок — проверяющий запускается с его карточкой, а не на умолчании агента', () =>
+  withWorker(async (worker) => {
+    await tick(worker)
+    assert.deepEqual(starts(), ["orca orchestration worker-start --task 'task_r' --worktree 'name:demo-wt' --agent 'codex' --model 'gpt-5' --effort 'high' --json"])
+  }, pilotScene(
+    {
+      tasks: { task_d: DEV_CARD, task_r: { stepId: 'review', agent: 'codex', model: 'gpt-5', effort: 'high', fallback: [] } },
+      reviews: { task_r: { devTaskId: 'task_d', devStepId: 'dev', maxRounds: 2, source: 'verdict' } },
+      verdicts: { task_r: 'request-changes' }, rounds: { __retry_review_task_d: 1 }
+    },
+    { tasks: taskRows([['task_r', 'succeeded'], ['task_d', 'succeeded']]) }
+  )))
+
+test('автопилот: подшаг упал — целевой шаг перезапускается с карточкой, а не с одним агентом', () =>
+  withWorker(async (worker) => {
+    await tick(worker)
+    assert.deepEqual(starts(), [`orca orchestration worker-start --task 'task_d' --worktree 'name:demo-wt' ${DEV_FLAGS}`])
+  }, pilotScene(
+    { tasks: { task_d: DEV_CARD }, reviews: { task_c: { devTaskId: 'task_d', devStepId: 'dev', maxRounds: 2, source: 'failure' } } },
+    { tasks: taskRows([['task_c', 'failed'], ['task_d', 'succeeded']]) }
+  )))
+
+test('автопилот: optional-подшаг по запросу RUN из отчёта — с карточкой шага', () =>
+  withWorker(async (worker) => {
+    await tick(worker)
+    assert.deepEqual(starts(), [`orca orchestration worker-start --task 'task_o' --worktree 'name:demo-wt' ${DEV_FLAGS}`])
+  }, pilotScene(
+    {
+      tasks: { task_o: { stepId: 'plan/research', agent: 'antigravity', model: 'gemini-4-neon', effort: 'high', fallback: [] } },
+      optionals: { task_o: { parentTaskId: 'task_p', stepId: 'research' } }
+    },
+    {
+      tasks: taskRows([['task_p', 'succeeded'], ['task_o', 'pending']]),
+      workerList: succeeded('task_p'),
+      workerRead: JSON.stringify({ ok: true, result: { dispatchId: 'ctx_p', transcript: { messages: [
+        { role: 'assistant', blocks: [{ type: 'text', text: 'План готов.\nRUN: research' }] }
+      ] } } })
+    }
+  )))
+
+const FAILOVER_CATALOG = [
+  { agent: 'claude', discovered: { models: [{ id: 'opus', label: 'Opus' }] } },
+  { agent: 'kimi', discovered: { models: [{ id: 'k2', label: 'K2' }] } },
+  { agent: 'codex', discovered: { models: [{ id: 'opus', label: 'Opus' }] } }
+].map((row) => JSON.stringify(row)).join('\n')
+
+test('фейловер: модель и effort шага едут на следующий агент, только если тот знает эту модель', () =>
+  withWorker(async (worker) => {
+    await tick(worker)
+    assert.deepEqual(starts(), ["orca orchestration worker-start --task 'task_a' --worktree 'name:demo-wt' --agent 'kimi' --json"], 'kimi не знает opus — умолчание агента')
+    await tick(worker)
+    assert.equal(starts().length, 2, 'по одному запуску на тик')
+    assert.ok(starts()[1]?.endsWith("--agent 'codex' --model 'opus' --effort 'high' --json"), `codex знает opus — модель и effort едут\n${starts()[1]}`)
+    await tick(worker)
+    assert.equal(starts().length, 2, 'цепочка исчерпана — провал остаётся человеку')
+  }, pilotScene(
+    { tasks: { task_a: { stepId: 'plan', agent: 'claude', model: 'opus', effort: 'high', fallback: ['kimi', 'codex'] } } },
+    { tasks: taskRows([['task_a', 'failed']]), catalogRows: FAILOVER_CATALOG }
+  )))
+
+test('фейловер: агента нет в каталоге моделей — модель карточки не отнимаем', () =>
+  withWorker(async (worker) => {
+    await tick(worker)
+    assert.deepEqual(starts(), ["orca orchestration worker-start --task 'task_a' --worktree 'name:demo-wt' --agent 'zcode' --model 'opus' --effort 'high' --json"])
+  }, pilotScene(
+    { tasks: { task_a: { stepId: 'plan', agent: 'claude', model: 'opus', effort: 'high', fallback: ['zcode'] } } },
+    { tasks: taskRows([['task_a', 'failed']]), catalogRows: FAILOVER_CATALOG }
+  )))
 
 // ---- брошенные раны: воркспейс удалён -----------------------------------------------------------
 const WT_GONE = '/Users/tester/orca/workspaces/demo/gone-wt'
