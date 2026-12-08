@@ -2734,6 +2734,10 @@ export default function activate(orca: OrcaWorkerApi): void {
    *  «не определён», и «↳ в проект» падал, не зная куда копировать. */
   async function projectOfFocusedWorkspace(workspaceId: string | undefined): Promise<WfProject | null> {
     if (!workspaceId) return null
+    // project.list появился в Orca 1.4.259, а манифест обещает 1.4.248: на старой Орке запасового
+    // определения нет — проект, как прежде, называет только терминал, иначе панель предложит
+    // выбрать его вручную.
+    if (!orca.host.has('project.list')) return null
     const timed = <T>(call: Promise<T>): Promise<T | null> =>
       Promise.race([call.catch(() => null), sleep(3_000).then(() => null)])
     const list = await timed(orca.host.call('workspace.list', undefined))
