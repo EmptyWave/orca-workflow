@@ -1525,7 +1525,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   async function workflowsDir(source: 'library' | 'project', projectPath: string | null): Promise<string> {
     if (source === 'library') return libraryDir()
-    if (!projectPath) throw new BridgeError('project-источник требует projectPath', 'no_terminal')
+    if (!projectPath) throw new BridgeError('проект не выбран — открой панель в воркспейсе проекта или выбери проект в списке', 'cli_error')
     return `${projectPath.replace(/\/+$/, '')}/.orca/workflows`
   }
 
@@ -2330,7 +2330,9 @@ export default function activate(orca: OrcaWorkerApi): void {
         .map((repo) => ({
           repoId: String(field(repo, 'id') ?? ''),
           name: String(field(repo, 'displayName') ?? ''),
-          path: String(field(repo, 'path') ?? '')
+          // Как в detectProject — настоящий адрес: реестр Орки хранит пути и через старый
+          // симлинк, а панель сравнивает адреса при смене проекта.
+          path: realPath(String(field(repo, 'path') ?? ''))
         }))
         .filter((p) => p.path !== '')
     }
@@ -2664,7 +2666,9 @@ export default function activate(orca: OrcaWorkerApi): void {
         isWorkflow = true
       }
     }
-    projectCache = { at: Date.now(), project, isWorkflow }
+    // «Проект не найден» не кэшируем: открыл терминал (или фокус вернулся в проект) — проект
+    // должен появиться уже со следующим запросом, а не через минуту.
+    projectCache = project ? { at: Date.now(), project, isWorkflow } : null
     bridge.pin(project?.path ?? null)
     return { project, isWorkflow }
   })
@@ -2687,7 +2691,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     // when it answers fast, still wins: it names the focused workspace's own first terminal.
     const [context, combined] = await Promise.all([
       Promise.race([
-        orca.host.call<{ terminals?: Array<{ id: string }> }>('workspace.readContext', undefined).catch(() => null),
+        orca.host.call('workspace.readContext', undefined).catch(() => null),
         sleep(3_000).then(() => null)
       ]),
       bridge.run(`echo __WFC__; orca terminal list --json; echo __WFR__; orca repo list --json; echo __WFE__`)
@@ -2700,14 +2704,19 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     const terminalJson = between('__WFC__', '__WFR__')
     const repoJson = between('__WFR__', '__WFE__')
+    const byTerminal = projectOfTerminal(terminalJson, repoJson, context?.terminals?.[0]?.id ?? '')
+    // Терминала нет (воркспейс, где ещё не открыли ни один) или он не опознан — проект называет
+    // сам воркспейс в фокусе.
+    return byTerminal ?? (await projectOfFocusedWorkspace(context?.workspaceId))
+  }
+
+  function projectOfTerminal(terminalJson: string, repoJson: string, wanted: string): WfProject | null {
     if (!terminalJson) return null
-    const wanted = context?.terminals?.[0]?.id ?? ''
     try {
       const listing = JSON.parse(extractJson(terminalJson)) as { result?: { terminals?: Array<{ handle?: string; worktreeId?: string }> } }
       const terminals = listing.result?.terminals ?? []
       const entry = terminals.find((t) => t.handle === wanted)
-      const worktreeId = entry?.worktreeId ?? ''
-      const repoId = worktreeId.split('::')[0]
+      const repoId = (entry?.worktreeId ?? '').split('::')[0]
       if (!repoId) return null
       const repos = JSON.parse(extractJson(repoJson)) as { result?: { repos?: Array<{ id?: string; displayName?: string; path?: string }> } }
       const repo = (repos.result?.repos ?? []).find((r) => r.id === repoId)
@@ -2718,6 +2727,24 @@ export default function activate(orca: OrcaWorkerApi): void {
     } catch {
       return null
     }
+  }
+
+  /** Проект воркспейса в фокусе — по его id, без терминалов. Так находится проект воркспейса,
+   *  где ещё не открыли ни один терминал (открыл проект и сразу панель): раньше он оставался
+   *  «не определён», и «↳ в проект» падал, не зная куда копировать. */
+  async function projectOfFocusedWorkspace(workspaceId: string | undefined): Promise<WfProject | null> {
+    if (!workspaceId) return null
+    const timed = <T>(call: Promise<T>): Promise<T | null> =>
+      Promise.race([call.catch(() => null), sleep(3_000).then(() => null)])
+    const list = await timed(orca.host.call('workspace.list', undefined))
+    const row = list?.workspaces.find((w) => w.id === workspaceId)
+    if (!row || (!row.projectId && !row.project)) return null
+    const projects = await timed(orca.host.call('project.list', undefined))
+    const project =
+      projects?.projects.find((p) => p.id === row.projectId) ??
+      (row.project ? projects?.projects.find((p) => p.name === row.project) : undefined)
+    if (!project || project.path === '') return null
+    return { repoId: project.id, name: project.name, path: realPath(project.path) }
   }
 
   orca.panels.handle('template.list', async ({ source, projectPath }) => {

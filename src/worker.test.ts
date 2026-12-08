@@ -43,9 +43,9 @@ const OWN = `${homedir()}/my-templates/workflows`
 
 // Воркспейсы тестового хоста; сцена может подменить список (opts.workspaces).
 const DEFAULT_WORKSPACES = [
-          { id: 'w1', kind: 'worktree', name: 'biz.erp', path: '/Users/tester/PhpstormProjects/biz.erp', branch: 'master', project: 'repo:1', hostId: 'local' },
-          { id: 'w2', kind: 'worktree', name: 'other', path: '/x/other', branch: 'feature/x', project: 'repo:2', hostId: 'local' },
-          { id: 'w3', kind: 'worktree', name: 'momento', path: '/Users/tester/orca/workspaces/biz.erp/momento', branch: 'feat/momento', project: 'repo:1', hostId: 'local' }
+  { id: 'w1', kind: 'worktree', name: 'biz.erp', path: '/Users/tester/PhpstormProjects/biz.erp', branch: 'master', project: 'biz.erp', projectId: 'r1', hostId: 'local' },
+  { id: 'w2', kind: 'worktree', name: 'other', path: '/x/other', branch: 'feature/x', project: 'other', projectId: 'r2', hostId: 'local' },
+  { id: 'w3', kind: 'worktree', name: 'momento', path: '/Users/tester/orca/workspaces/biz.erp/momento', branch: 'feat/momento', project: 'biz.erp', projectId: 'r1', hostId: 'local' }
 ]
 
 // Карточки воркеров тестового хоста; сцена добавляет/заменяет свои (opts.workers) или убирает (opts.dropWorkers).
@@ -61,7 +61,7 @@ const CARDS: Record<string, string> = {
 /** Ответ команды мока: строка — stdout; объект с __throw — отказ (как у execFile: stdout, stderr, код выхода). */
 type Canned = string | { __throw: true; stdout: string; stderr: string }
 
-function makeHost(opts: { focus?: string; storage?: Record<string, unknown>; workerRead?: string; inbox?: string; workerList?: string; dispatchTimes?: string; tasks?: string; gates?: string; ready?: string; workspaces?: unknown[]; repoPath?: string; workers?: Record<string, string>; dropWorkers?: string[]; runId?: string | (() => string); runList?: string; coordinators?: string | (() => string); closedTasks?: string; mailClosesGate?: boolean; sendAnswer?: string; settings?: Record<string, unknown>; library?: { bundled?: boolean; own?: string[] }; projectLacks?: string[]; catalogRows?: string; installedAgents?: string; launchAnswers?: string[]; terminals?: string; launchRefusal?: string; screens?: string; projectWorkerFiles?: Record<string, string>; orphanStat?: string; agentList?: string } = {}) {
+function makeHost(opts: { focus?: string; storage?: Record<string, unknown>; workerRead?: string; inbox?: string; workerList?: string; dispatchTimes?: string; tasks?: string; gates?: string; ready?: string; workspaces?: unknown[]; repoPath?: string; workers?: Record<string, string>; dropWorkers?: string[]; runId?: string | (() => string); runList?: string; coordinators?: string | (() => string); closedTasks?: string; mailClosesGate?: boolean; sendAnswer?: string; settings?: Record<string, unknown>; library?: { bundled?: boolean; own?: string[] }; projectLacks?: string[]; catalogRows?: string; installedAgents?: string; launchAnswers?: string[]; terminals?: string; launchRefusal?: string; screens?: string; projectWorkerFiles?: Record<string, string>; orphanStat?: string; agentList?: string; noTerminals?: boolean; workspaceId?: string | null; projects?: unknown[] } = {}) {
   let created = 0
   let mailSent = false // координатору уже отправили письмо из панели
   const createdWorktrees: string[] = [] // что «создала» команда worktree create в этой сцене
@@ -328,12 +328,20 @@ function makeHost(opts: { focus?: string; storage?: Record<string, unknown>; wor
     settings: opts.settings,
     results: {
       'workspace.readContext': {
+        workspaceId: opts.workspaceId === null ? undefined : (opts.workspaceId ?? 'w1'),
         branch: 'master',
         displayName: 'biz.erp',
-        terminals: [opts.focus ? { id: opts.focus, title: 'Terminal' } : { id: 't1', title: 'workflow-view bridge' }]
+        // Сцена noTerminals: воркспейс в фокусе, где ещё не открыли ни один терминал.
+        terminals: opts.noTerminals
+          ? []
+          : [opts.focus ? { id: opts.focus, title: 'Terminal' } : { id: 't1', title: 'workflow-view bridge' }]
       },
       'workspace.list': {
         workspaces: opts.workspaces ?? DEFAULT_WORKSPACES,
+        truncated: false
+      },
+      'project.list': {
+        projects: opts.projects ?? [{ id: 'r1', name: 'biz.erp', kind: 'git', hostId: 'local', path: '/Users/tester/PhpstormProjects/biz.erp' }],
         truncated: false
       },
       'editor.open': { opened: true },
@@ -354,7 +362,7 @@ const spawned = (): string[] => spawnedCommands
 
 async function withWorker(
   fn: (worker: Awaited<ReturnType<typeof mountWorker>>, host: MockHost, ensured: string[]) => Promise<void>,
-  opts: { focus?: string; storage?: Record<string, unknown>; workerRead?: string; inbox?: string; workerList?: string; dispatchTimes?: string; workspaces?: unknown[]; repoPath?: string; workers?: Record<string, string>; dropWorkers?: string[]; runId?: string | (() => string); runList?: string; coordinators?: string | (() => string); closedTasks?: string; mailClosesGate?: boolean; sendAnswer?: string; settings?: Record<string, unknown>; library?: { bundled?: boolean; own?: string[] }; projectLacks?: string[]; catalogRows?: string; installedAgents?: string; launchAnswers?: string[]; terminals?: string; launchRefusal?: string; screens?: string; projectWorkerFiles?: Record<string, string>; orphanStat?: string; agentList?: string } = {}
+  opts: { focus?: string; storage?: Record<string, unknown>; workerRead?: string; inbox?: string; workerList?: string; dispatchTimes?: string; workspaces?: unknown[]; repoPath?: string; workers?: Record<string, string>; dropWorkers?: string[]; runId?: string | (() => string); runList?: string; coordinators?: string | (() => string); closedTasks?: string; mailClosesGate?: boolean; sendAnswer?: string; settings?: Record<string, unknown>; library?: { bundled?: boolean; own?: string[] }; projectLacks?: string[]; catalogRows?: string; installedAgents?: string; launchAnswers?: string[]; terminals?: string; launchRefusal?: string; screens?: string; projectWorkerFiles?: Record<string, string>; orphanStat?: string; agentList?: string; noTerminals?: boolean; workspaceId?: string | null; projects?: unknown[] } = {}
 ): Promise<void> {
   const host = makeHost(opts)
   const canned = currentCanned as (command: string) => Canned
@@ -876,7 +884,7 @@ test('запуск координатора: два голых шелла под
 /** Поднимает демо-ран из библиотеки на заданных карточках (поверх базовых), ждёт окончания job. */
 function raiseDemo(
   fn: (r: { job: any; worker: Awaited<ReturnType<typeof mountWorker>>; host: MockHost }) => Promise<void>,
-  scene: { workers?: Record<string, string>; dropWorkers?: string[]; worktreeName?: string; launchAnswers?: string[]; terminals?: string; agent?: string; raiseModel?: string; raiseEffort?: string; settings?: Record<string, unknown>; catalogRows?: string; installedAgents?: string; launchRefusal?: string; screens?: string; projectWorkerFiles?: Record<string, string>; orphanStat?: string; agentList?: string } = {}
+  scene: { workers?: Record<string, string>; dropWorkers?: string[]; worktreeName?: string; launchAnswers?: string[]; terminals?: string; agent?: string; raiseModel?: string; raiseEffort?: string; settings?: Record<string, unknown>; catalogRows?: string; installedAgents?: string; launchRefusal?: string; screens?: string; projectWorkerFiles?: Record<string, string>; orphanStat?: string; agentList?: string; noTerminals?: boolean; workspaceId?: string | null; projects?: unknown[] } = {}
 ): Promise<void> {
   return withWorker(async (worker, host) => {
     // agent '' — форма не тронута: координатор по карточке (так шлёт панель с вариантом «по карточке»).
@@ -1264,6 +1272,42 @@ test('project.current вне проекта держит скоуп на про�
   }, {
     focus: 't2',
     storage: { 'runmeta.run_1': { projectPath: '/Users/tester/PhpstormProjects/biz.erp' } }
+  }))
+
+test('project.current: в воркспейсе ещё нет терминалов — проект находится по id воркспейса, а не «не определён»', () =>
+  withWorker(async (worker) => {
+    // У коллеги «↳ в проект» падал с «project-источник требует projectPath»: проект искали по
+    // первому терминалу воркспейса, а терминалов ещё не было (открыл проект и сразу панель).
+    const current = await worker.request('project.current')
+    assert.deepEqual(current.project, { repoId: 'r1', name: 'biz.erp', path: '/Users/tester/PhpstormProjects/biz.erp' })
+    assert.equal(current.isWorkflow, true)
+  }, { noTerminals: true }))
+
+test('project.current: воркспейс без терминалов и без проекта в Орке — «не найден» не кэшируется: терминал появился, проект найден сразу', () =>
+  withWorker(async (worker, host) => {
+    const first = await worker.request('project.current')
+    assert.equal(first.project, null, 'проекта в списке Орки нет — честный null')
+    host.respond('workspace.readContext', { workspaceId: 'w1', branch: 'master', displayName: 'biz.erp', terminals: [{ id: 't1', title: 'Terminal' }] })
+    const second = await worker.request('project.current')
+    assert.equal(second.project?.path, '/Users/tester/PhpstormProjects/biz.erp', 'терминал открыли — без минуты ожидания')
+  }, { noTerminals: true, projects: [] }))
+
+test('копия из библиотеки в проект без выбранного проекта — честный отказ, ничего не записано', () =>
+  withWorker(async (worker) => {
+    await assert.rejects(
+      () => worker.request('template.copy', { from: 'library', to: 'project', templateId: 'demo', fromProjectPath: null, toProjectPath: null }),
+      /проект не выбран — открой панель в воркспейсе проекта или выбери проект в списке/
+    )
+    assert.ok(!spawned().some((c) => /(^|[;&( ])(cp|mkdir)( |$)/.test(c)), 'без проекта ничего не создано и не скопировано')
+  }))
+
+test('копия из библиотеки в выбранный вручную проект — шаблон ложится в .orca/workflows проекта', () =>
+  withWorker(async (worker) => {
+    const answer = await worker.request('template.copy', { from: 'library', to: 'project', templateId: 'demo', fromProjectPath: null, toProjectPath: PROJECT })
+    assert.equal(answer.ok, true)
+    const copied = spawned().find((c) => c.includes('cp ') && c.includes(`${PROJECT}/.orca/workflows`))
+    assert.ok(copied, 'команда копирования в проект')
+    assert.ok(copied.includes(`${BUNDLED}/demo.yaml`), `источник — шаблон библиотеки\n${copied}`)
   }))
 
 test('template.edit открывает файл шаблона в Orca', () =>

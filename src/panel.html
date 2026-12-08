@@ -536,6 +536,20 @@
         } catch { /* keep the remembered one */ }
         // Templates may have failed while the project was still unknown — retry now.
         if (S.tab === 'templates' && (S.templates === null || S.templates.length === 0)) void loadTemplates()
+        // Проект не определился — покажем проекты Орки, чтобы человек выбрал сам.
+        if (!S.project) void loadProjects()
+        render()
+      }
+      /** Проекты Орки — для выбора, когда проект воркспейса в фокусе не определился: без него
+       *  «↳ в проект» не знает, куда копировать. */
+      let projListBusy = false
+      async function loadProjects() {
+        if (projListBusy || S.projects) return
+        projListBusy = true
+        try {
+          const answer = await req('projects.list', undefined, 30000)
+          S.projects = [...(answer.projects ?? [])].sort((a, b) => String(a.name || a.path).localeCompare(String(b.name || b.path)))
+        } catch { S.projects = [] } finally { projListBusy = false }
         render()
       }
       /** Все раны для вкладки Run history: чистка старья и навигация по памяти. */
@@ -732,6 +746,7 @@
         setBusy('копирование шаблона')
         const from = S.tplFellBack ? 'library' : S.tplSource
         try {
+          if (to === 'project' && !S.project) throw new Error('проект не выбран — выбери проект в списке выше')
           await req('template.copy', {
             from, to, templateId: S.tplId,
             fromProjectPath: from === 'project' ? S.project?.path ?? null : null,
@@ -1015,6 +1030,23 @@
             row.style.display = q === '' || (row.textContent || '').toLowerCase().includes(q) ? '' : 'none'
           })
         }
+        document.querySelectorAll('[data-pick-project]').forEach((node) => {
+          node.onchange = async () => {
+            const picked = (S.projects || []).find((p) => p.path === node.value)
+            if (!picked) return
+            // Выбор человека и есть скоуп панели: чип «Проект», шаблоны проекта и «↳ в проект» — с ним.
+            // Библиотеку показывали лишь потому, что проекта не было (fresh machine): после выбора
+            // остаёмся на ней — человек как раз собирался копировать из неё в проект.
+            if (S.tplFellBack) S.tplSource = 'library'
+            S.tplFellBack = false
+            S.project = picked
+            await orca.storage.set('html.project', picked).catch(() => {})
+            S.templates = null
+            S.tplId = null
+            render()
+            void loadTemplates()
+          }
+        })
         document.querySelectorAll('[data-bind-select]').forEach((node) => {
           node.onchange = async () => {
             const key = node.dataset.bindSelect
@@ -1642,6 +1674,9 @@ ${S.modelOpen ? (S.agent === '' ? `              <div class="ctxlist"><div class
         const libChip = effSource === 'library'
           ? `<span class="chip" title="Шаблоны и карточки воркеров читаются из: ${esc(S.cfg?.libraryResolved ?? '…')}">${libReadOnly ? 'встроенная библиотека · только для чтения' : 'своя библиотека'}</span>`
           : ''
+        // Проект в фокусе не определился — его выбирает человек из проектов Орки: иначе «↳ в проект»
+        // не знает, куда копировать (падал с «project-источник требует projectPath»).
+        const projectPicker = projectPickerHtml()
         const project = S.project
           ? `<div class="rowline spread" style="margin-bottom:8px">
               <span class="chip">Проект: ${esc(S.project.name)}</span>
@@ -1649,11 +1684,11 @@ ${S.modelOpen ? (S.agent === '' ? `              <div class="ctxlist"><div class
               ${libChip}
             </div>`
           : effSource === 'project'
-            ? `<div class="callout warning">Проект не найден — открой workspace репозитория в Orca.</div>`
+            ? `<div class="callout warning">Проект не найден — открой workspace репозитория в Orca или выбери проект в списке ниже.</div>${projectPicker}`
             : `<div class="rowline spread" style="margin-bottom:8px">
                 ${S.tplFellBack ? '<span class="chip">не в проекте — показана библиотека</span>' : '<span></span>'}
                 ${libChip}
-              </div>`
+              </div>${projectPicker}`
         if (!S.templates) { void loadTemplates(); return header + project + stuck('шаблоны') }
         if (S.templates.length === 0) {
           return header + project + (effSource === 'project'
@@ -1735,9 +1770,21 @@ ${S.ctxCustom
             ${coordinatorFields(tpl)}
             <div class="rowline" style="margin-top:9px; flex-wrap:wrap">
               ${raiseButton(tpl)}
-              ${effSource === 'library' ? `<button class="btn" data-act="copy-project">↳ в проект</button>` : `<button class="btn" data-act="copy-library"${libReadOnly ? ' disabled title="Встроенная библиотека только для чтения — задай свой каталог в Настройках"' : ''}>↳ в библиотеку</button>`}
+              ${effSource === 'library' ? `<button class="btn" data-act="copy-project"${S.project ? '' : ' disabled title="Проект не определён — выбери проект в списке выше"'}>↳ в проект</button>` : `<button class="btn" data-act="copy-library"${libReadOnly ? ' disabled title="Встроенная библиотека только для чтения — задай свой каталог в Настройках"' : ''}>↳ в библиотеку</button>`}
             </div>
             ${raiseCard()}</div>`
+      }
+
+      /** Список проектов Орки для ручного выбора — только пока проект в фокусе не определён. */
+      function projectPickerHtml() {
+        if (S.project || !S.projects) return ''
+        if (S.projects.length === 0) return '<div class="callout warning">Проект не найден: в Orca нет ни одного репозитория — открой workspace репозитория.</div>'
+        return `<label class="rowline" style="gap:8px;margin-bottom:8px" title="Orca не определила проект воркспейса в фокусе — выбери проект сам: с ним работают шаблоны проекта и «↳ в проект»">
+          <span class="tiny muted">проект не определён — выбрать:</span>
+          <select data-pick-project style="flex:1;min-width:0;max-width:360px">
+            <option value="">— выбери проект —</option>
+            ${S.projects.map((p) => `<option value="${esc(p.path)}">${esc(p.name || p.path)}${p.name && p.path && p.name !== p.path ? ' · ' + esc(p.path) : ''}</option>`).join('')}
+          </select></label>`
       }
 
       /** Кнопка «Поднять Run»: пока джоба running — глухая, с лоадером; текст меняется. */
