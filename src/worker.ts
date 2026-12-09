@@ -1593,6 +1593,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           steps: parsed.steps,
           error: null,
           workers: parsed.workers,
+          workersFolder: null,
           missingWorkers: [],
           coordinator: null,
           coordinatorGeneral: null
@@ -1608,6 +1609,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           steps: [],
           error: message(error),
           workers: null,
+          workersFolder: null,
           missingWorkers: [],
           coordinator: null,
           coordinatorGeneral: null
@@ -1615,13 +1617,16 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
     // Resolve worker cards into steps (agents, models, failover chains) for the preview,
-    // and surface steps whose worker has no card. У шаблона с папкой (`workers`) одноимённая
-    // карточка из неё заменяет общую — превью показывает агента той карточки, что пойдёт в ран.
+    // and surface steps whose worker has no card. Одноимённая карточка из папки шаблона (явное
+    // `workers` или папка с именем его id) заменяет общую — превью показывает агента той
+    // карточки, что пойдёт в ран; `workersFolder` называет папку, когда она что-то заменила.
     const every: WfSpecialist[] = []
     const common = await loadSpecialists(source === 'project' ? projectPath : null, false, [], every)
     for (const template of templates) {
       if (template.error) continue
-      const specialists = bindWorkerFolder(template.workers, common, every)
+      const folder = workerFolderOf(template)
+      const specialists = bindWorkerFolder(folder, common, every)
+      template.workersFolder = specialists.some((card) => card.file === `${folder}/${card.slug}.yaml`) ? folder : null
       const resolved = resolveSteps(template, specialists, {})
       template.steps = resolved
       const known = new Set(specialists.map((sp) => sp.slug))
@@ -1784,9 +1789,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     return out
   }
 
-  /** Карточки шаблона с папкой (`workers: <папка>`): карточка `<папка>/<слаг>.yaml` заменяет
-   *  общую с тем же слагом — так два флоу с одинаковыми слагами работают разными карточками
-   *  (общие — на одном агенте, в папке — на другом). Своей карточки нет — остаётся общая.
+  /** Папка карточек шаблона: явная (`workers: <папка>`) или, по умолчанию, названная его id —
+   *  шаблон `research` смотрит в `.orca/workers/research/` без всяких полей. */
+  function workerFolderOf(template: { id: string; workers?: string | null }): string {
+    return template.workers?.trim() || template.id
+  }
+
+  /** Карточки шаблона с папкой: карточка `<папка>/<слаг>.yaml` заменяет общую с тем же слагом —
+   *  так два флоу с одинаковыми слагами работают разными карточками (общие — на одном агенте,
+   *  в папке — на другом). Своей карточки нет — остаётся общая. Папки нет — тоже.
    *  `every` — все карточки, включая затемнённые: карточка папки почти всегда такая. */
   function bindWorkerFolder(folder: string | null | undefined, cards: WfSpecialist[], every: WfSpecialist[]): WfSpecialist[] {
     if (!folder) return cards
@@ -1804,10 +1815,10 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   /** Карточки для шаблона: общие (проект побеждает библиотеку, менее вложенный файл — более
    *  вложенный) и, если у шаблона задана папка `workers`, — с подменой из неё. */
-  async function templateCards(template: { workers?: string | null }, projectPath: string | null): Promise<WfSpecialist[]> {
+  async function templateCards(template: { id: string; workers?: string | null }, projectPath: string | null): Promise<WfSpecialist[]> {
     const every: WfSpecialist[] = []
     const cards = await loadSpecialists(projectPath, false, [], every)
-    return bindWorkerFolder(template.workers, cards, every)
+    return bindWorkerFolder(workerFolderOf(template), cards, every)
   }
 
   /** Файл карточки внутри каталога воркеров. `file` — путь существующей карточки относительно
@@ -3199,7 +3210,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const target = cardFileIn(cardDir, slug.trim(), file)
     const relCard = target.slice(cardDir.length + 1)
     // Refuse while any project template still references the worker — именно эту карточку:
-    // у шаблона с папкой (`workers`) действует карточка из его папки, а одноимённая общая
+    // у шаблона с папкой (явной или названной его id) действует карточка из его папки, а одноимённая общая
     // (или карточка другой папки) для него без эффекта — её удалять можно.
     const wfDir = `${projectPath.replace(/\/+$/, '')}/.orca/workflows`
     const every: WfSpecialist[] = []
@@ -3220,7 +3231,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       try {
         const template = parseTemplate(file.replace(/\.yaml$/, ''), parseYaml(raw))
         const refers = [...template.steps, ...template.steps.flatMap((st) => st.sub ?? [])].some((st) => st.specialist === slug)
-        const uses = refers && bindWorkerFolder(template.workers, common, every).some((card) => card.slug === slug && card.file === relCard)
+        const uses = refers && bindWorkerFolder(workerFolderOf(template), common, every).some((card) => card.slug === slug && card.file === relCard)
         if (uses) throw new BridgeError(`специалиста «${slug}» используется шаблоном ${file} — сначала убери его из шаблона`, 'cli_error')
       } catch (error) {
         if (error instanceof BridgeError) throw error

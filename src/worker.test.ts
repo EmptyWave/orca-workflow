@@ -1155,9 +1155,9 @@ test('папка воркеров флоу: одноимённая карточ�
   withWorker(async (worker) => {
     const listed = await worker.request('template.list', { source: 'project', projectPath: PROJECT })
     const by = Object.fromEntries(listed.templates.map((t) => [t.id, t]))
-    assert.deepEqual([by.research.workers, card(by.research.steps, 'docs-researcher')], ['research', ['claude', 'sonnet']], 'флоу с папкой берёт карточку из неё')
+    assert.deepEqual([by.research.workers, by.research.workersFolder, card(by.research.steps, 'docs-researcher')], ['research', 'research', ['claude', 'sonnet']], 'флоу с папкой берёт карточку из неё')
+    assert.deepEqual([by.research['steps'][0].spec, by['research-gemini'].workersFolder], ['CLAUDE DOCS', null], 'спека — из карточки папки; у флоу без своей папки — ничего не подменено')
     assert.deepEqual(card(by.research.steps, 'research-synthesizer'), ['antigravity', 'gemini-4-neon'], 'в папке своей карточки нет — общая')
-    assert.deepEqual(by.research.steps[0].spec, 'CLAUDE DOCS', 'спека — из карточки папки')
     assert.deepEqual([by['research-gemini'].workers, card(by['research-gemini'].steps, 'docs-researcher')], [null, ['antigravity', 'gemini-4-neon']], 'флоу без папки — общая, как раньше')
     assert.deepEqual(by.research.missingWorkers, [])
   }, FOLDER_SCENE))
@@ -1195,6 +1195,55 @@ test('редактору карточки приходят с учётом па�
     const other = await worker.request('workers.listSmart', { slugs: ['docs-researcher'], workers: 'no-such-folder' })
     assert.deepEqual(card(other.workers, 'docs-researcher'), ['antigravity', 'gemini-4-neon'], 'пустая папка — общие карточки')
   }, FOLDER_SCENE))
+
+const T_BY_ID = T_FOLDER.replace('workers: research\n', '') // папка не задана — действует умолчание: папка названа id шаблона
+
+test('по умолчанию папка карточек названа id шаблона — поле workers не нужно', () =>
+  withWorker(async (worker, host) => {
+    const listed = await worker.request('template.list', { source: 'project', projectPath: PROJECT })
+    const found = listed.templates.find((x) => x.id === 'research')
+    assert.ok(found, 'шаблон research есть в списке проекта')
+    const t = found!
+    assert.deepEqual([t.workers, t.workersFolder, card(t.steps, 'docs-researcher'), card(t.steps, 'research-synthesizer')], [null, 'research', ['claude', 'sonnet'], ['antigravity', 'gemini-4-neon']], 'шаблон research смотрит в research/ сам; шага без своей карточки это не касается')
+    const job = await raiseProjectTemplate(worker, 'research')
+    assert.equal(job.status, 'done', job.error ?? '')
+    const auto = host.data().storage[`auto.${job.runId}`] as { tasks: Record<string, { stepId: string; agent: string; model: string | null }> }
+    assert.deepEqual(card(Object.values(auto.tasks).map((x) => ({ ...x, slug: x.stepId })), 'docs'), ['claude', 'sonnet'], 'ран — на карточке из папки по id')
+    assert.ok(briefOf(briefWrites(job.runId)[0] ?? '').includes("запуск воркера: --agent 'claude' --model 'sonnet'"), 'и бриф это велит')
+  }, { projectWorkerFiles: FLOW_CARDS, projectTemplates: { 'research.workflow.yaml': T_BY_ID } }))
+
+test('поле workers называет другую папку — оно сильнее папки по id; папки с именем id нет — общие карточки', () =>
+  withWorker(async (worker) => {
+    const listed = await worker.request('template.list', { source: 'project', projectPath: PROJECT })
+    const by = Object.fromEntries(listed.templates.map((x) => [x.id, x]))
+    assert.deepEqual([by.research.workers, by.research.workersFolder, card(by.research.steps, 'docs-researcher')], ['plan', 'plan', ['codex', null]], 'явная папка побеждает папку по id')
+    assert.deepEqual([by['by-id'].workers, by['by-id'].workersFolder, card(by['by-id'].steps, 'docs-researcher')], [null, null, ['antigravity', 'gemini-4-neon']], 'папки by-id/ нет — работает общая, и превью ничего не приписывает')
+  }, {
+    projectWorkerFiles: { ...FLOW_CARDS, 'plan/docs-researcher': 'agent: codex\nspec: PLAN DOCS\n' },
+    projectTemplates: {
+      'research.workflow.yaml': T_FOLDER.replace('workers: research', 'workers: plan'),
+      'by-id.workflow.yaml': 'id: by-id\ntitle: T\nsteps:\n  - { id: docs, worker: docs-researcher }\n'
+    }
+  }))
+
+test('удаление карточки при папке по id: занята карточка папки, одноимённая общая — свободна', () =>
+  withWorker(async (worker) => {
+    await assert.rejects(
+      () => worker.request('workers.delete', { projectPath: PROJECT, slug: 'docs-researcher', file: 'research/docs-researcher.yaml' }),
+      /используется шаблоном research\.workflow\.yaml/
+    )
+    await worker.request('workers.delete', { projectPath: PROJECT, slug: 'docs-researcher', file: 'docs-researcher.yaml' })
+    assert.ok(spawned().some((c) => c.includes('rm -f') && c.includes('/.orca/workers/docs-researcher.yaml')), 'общая одноимённая удаляется')
+  }, { projectWorkerFiles: FLOW_CARDS, projectTemplates: { 'research.workflow.yaml': T_BY_ID } }))
+
+test('копия шаблона с папкой по id в библиотеку забирает карточки из этой папки — в ту же папку', () =>
+  withWorker(async (worker) => {
+    await worker.request('template.copy', { from: 'project', to: 'library', templateId: 'research', fromProjectPath: PROJECT, toProjectPath: null })
+    const copies = spawned().filter((c) => c.includes('cp ') && c.includes('/.orca/workers/'))
+    const libWorkers = OWN.replace(/\/workflows$/, '') + '/workers'
+    assert.ok(copies.some((c) => c.includes(`${PROJECT}/.orca/workers/research/docs-researcher.yaml`) && c.includes(`${libWorkers}/research/docs-researcher.yaml`)), `карточка из папки по id — в библиотеку с тем же путём\n${copies.join('\n')}`)
+    assert.ok(!copies.some((c) => c.includes(`${PROJECT}/.orca/workers/docs-researcher.yaml`)), 'общую одноимённую не берём')
+  }, { projectWorkerFiles: FLOW_CARDS, projectTemplates: { 'research.workflow.yaml': T_BY_ID }, settings: { libraryDir: '~/my-templates/workflows' }, library: { own: [OWN] } }))
 
 test('удаление карточки: занята та, что действует для шаблона — с папкой это карточка папки, а не одноимённая общая', () =>
   withWorker(async (worker) => {

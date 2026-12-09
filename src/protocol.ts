@@ -205,9 +205,13 @@ export type WfTemplate = {
   file: string
   steps: WfStep[]
   error: string | null
-  /** Папка карточек воркеров этого флоу (поле `workers` шаблона): одноимённая карточка из
-   *  `.orca/workers/<папка>/` заменяет общую; своей нет — работает общая. */
+  /** Папка карточек воркеров этого флоу, заданная в шаблоне (поле `workers`). Без поля флоу
+   *  смотрит в папку с именем своего id (`workerFolderOf`). */
   workers?: string | null
+  /** Папка, из которой шаблон реально взял карточки (явная или названная его id); null —
+   *  папки нет или она ничего не заменила. Одноимённая карточка из неё заменяет общую; своей
+   *  нет — работает общая. */
+  workersFolder?: string | null
   /** Step workers with no card in .orca/workers — the template needs them before a run. */
   missingWorkers: string[]
   /** Проектный шаблон: воркеры без карточки в проекте — работают карточкой из библиотеки.

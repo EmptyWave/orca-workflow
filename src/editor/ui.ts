@@ -208,8 +208,9 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
     }
     try {
       const slugs = graph.steps.flatMap((st) => [st.specialist ?? '', ...(st.sub ?? []).map((c) => c.specialist ?? '')]).filter(Boolean)
-      // Папка флоу (`workers`): воркер подменяет одноимённые карточки карточками из неё.
-      const answer = await request<{ workers: Sp[]; projectPath: string | null; shadowed?: Array<{ file: string; by: string }> }>('workers.listSmart', { slugs, workers: graph.workers || undefined }, 60000)
+      // Папка флоу — явная (`workers`) или названная id шаблона: воркер подменяет одноимённые
+      // карточки карточками из неё.
+      const answer = await request<{ workers: Sp[]; projectPath: string | null; shadowed?: Array<{ file: string; by: string }> }>('workers.listSmart', { slugs, workers: graph.workers || graph.id || undefined }, 60000)
       specialists = answer.workers ?? []
       shadowedCards = answer.shadowed ?? []
       if (answer.projectPath) projectPath = answer.projectPath
@@ -264,6 +265,8 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
     if (clean === graph.id) return
     graph.id = clean
     push()
+    // Папка по умолчанию названа id шаблона — карточки пересчитываются вместе с ним.
+    if (!graph.workers) void loadSpecialists()
   })
   // Папка карточек этого флоу (поле `workers`): у двух шаблонов с одними слагами — разные карточки.
   const FOLDER_RE = /^[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*$/
@@ -272,8 +275,8 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
   folderCap.textContent = 'воркеры'
   const folderInput = document.createElement('input')
   folderInput.className = 'folder'
-  folderInput.placeholder = 'папка (опц.)'
-  folderInput.title = 'Папка с карточками воркеров этого флоу в .orca/workers: одноимённая карточка из неё заменяет общую, своей нет — работает общая. Пусто — только общие карточки.'
+  folderInput.placeholder = 'по id шаблона'
+  folderInput.title = 'Папка с карточками воркеров этого флоу в .orca/workers: одноимённая карточка из неё заменяет общую, своей нет — работает общая. Пусто — папка с именем id шаблона.'
   folderInput.addEventListener('input', () => {
     const clean = folderInput.value.trim().replace(/^\/+|\/+$/g, '').replace(/[^A-Za-z0-9_/-]/g, '').replace(/\/{2,}/g, '/')
     if (clean === graph.workers) return
@@ -388,11 +391,14 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
       applyFilter()
     })
     panel.append(search, count)
-    if (graph.workers) {
+    // Папка флоу — явная (`workers`) или названная id шаблона; строка — только когда папка
+    // действительно заменила хоть одну карточку.
+    const flowFolder = graph.workers || graph.id
+    if (specialists.some((sp) => sp.file === `${flowFolder}/${sp.slug}.yaml`)) {
       const note = document.createElement('div')
       note.className = 'sp-only-unfiltered'
       note.style.cssText = 'font-size:11px;color:var(--orca-muted-foreground);margin:0 0 6px'
-      note.textContent = `Воркеры этого флоу — из папки ${graph.workers}/: её одноимённые карточки заменяют общие`
+      note.textContent = `Воркеры этого флоу — из папки ${flowFolder}/${graph.workers ? '' : ' (по умолчанию: она названа id шаблона)'}: её одноимённые карточки заменяют общие`
       panel.append(note)
     }
 
@@ -453,7 +459,7 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
       const folder = (sp.file ?? '').split('/').slice(0, -1).join('/')
       if (folder !== '') {
         const place = document.createElement('span')
-        const bound = folder === graph.workers && sp.file === `${graph.workers}/${sp.slug}.yaml`
+        const bound = folder === flowFolder && sp.file === `${flowFolder}/${sp.slug}.yaml`
         place.className = `tag${bound ? ' accent' : ''}`
         place.textContent = `${folder}/`
         place.title = `файл карточки: .orca/workers/${sp.file}${bound ? '; для этого флоу она заменяет одноимённую общую' : ''}`
