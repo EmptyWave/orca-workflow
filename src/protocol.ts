@@ -212,6 +212,8 @@ export type WfTemplate = {
    *  папки нет или она ничего не заменила. Одноимённая карточка из неё заменяет общую; своей
    *  нет — работает общая. */
   workersFolder?: string | null
+  /** Id шагов, чья папка (`.orca/workers/<id шага>/`) заменила хоть одну карточку своих воркеров. */
+  stepFolders?: string[]
   /** Step workers with no card in .orca/workers — the template needs them before a run. */
   missingWorkers: string[]
   /** Проектный шаблон: воркеры без карточки в проекте — работают карточкой из библиотеки.
@@ -344,7 +346,7 @@ declare module 'orca' {
      *  shallowest file wins): they sit on disk without any effect. */
     'workers.listSmart': {
       input: { slugs: string[]; workers?: string }
-      output: { workers: WfSpecialist[]; projectPath: string | null; shadowed: Array<{ file: string; by: string }> }
+      output: { workers: WfSpecialist[]; projectPath: string | null; shadowed: Array<{ file: string; by: string }>; all?: WfSpecialist[] }
     }
     /** Delete a specialist file; refuses while any project template still references it. */
     'workers.delete': {

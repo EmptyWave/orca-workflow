@@ -103,17 +103,23 @@ export function workerSlugsOf(graph: WfGraph): string[] {
 
 /** Карточки воркеров в два списка: `used` — те, на которые ссылается воркфлоу, в порядке
  *  упоминания в нём; `rest` — остальные карточки проекта по алфавиту. */
-export function orderWorkers<T extends { slug: string }>(cards: T[], usedSlugs: string[]): { used: T[]; rest: T[] } {
-  const bySlug = new Map(cards.map((card) => [card.slug, card]))
+/** `key` различает карточки: файл, а со старыми карточками без файла — слаг. Один слаг может
+ *  действовать для разных шагов из разных папок. */
+type CardKey = { slug: string; file?: string | null }
+const cardKey = (card: CardKey): string => card.file ?? card.slug
+
+export function orderWorkers<T extends CardKey>(cards: T[], usedSlugs: string[]): { used: T[]; rest: T[] } {
+  const byKey = new Map(cards.map((card) => [cardKey(card), card]))
   const used: T[] = []
   for (const slug of usedSlugs) {
-    const card = bySlug.get(slug)
-    if (card) {
-      used.push(card)
-      bySlug.delete(slug)
+    for (const card of cards) {
+      if (card.slug === slug && byKey.has(cardKey(card))) {
+        used.push(card)
+        byKey.delete(cardKey(card))
+      }
     }
   }
-  const rest = [...bySlug.values()].sort((a, b) => a.slug.localeCompare(b.slug, 'ru', { sensitivity: 'base', numeric: true }))
+  const rest = [...byKey.values()].sort((a, b) => a.slug.localeCompare(b.slug, 'ru', { sensitivity: 'base', numeric: true }))
   return { used, rest }
 }
 

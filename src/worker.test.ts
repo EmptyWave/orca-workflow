@@ -1245,6 +1245,102 @@ test('копия шаблона с папкой по id в библиотеку 
     assert.ok(!copies.some((c) => c.includes(`${PROJECT}/.orca/workers/docs-researcher.yaml`)), 'общую одноимённую не берём')
   }, { projectWorkerFiles: FLOW_CARDS, projectTemplates: { 'research.workflow.yaml': T_BY_ID }, settings: { libraryDir: '~/my-templates/workflows' }, library: { own: [OWN] } }))
 
+// ---- папка ШАГА (по ТЗ): `.orca/workers/<id шага>/` — первая для воркеров этого шага ------------------
+// Так разложен biz.erp: plan/, plan-review/, development/, code-review/, tests/, commit/ — папки
+// шагов флоу разработки, research/ — папка шага ресёрча. Порядок: папка шага → папка шаблона → общие.
+const STEP_CARDS = {
+  'docs-researcher': 'agent: antigravity\nmodel: gemini-4-neon\nspec: COMMON\n',
+  'plan/docs-researcher': 'agent: claude\nmodel: sonnet\nspec: PLAN\n',
+  'research/docs-researcher': 'agent: codex\nmodel: gpt-5\nspec: RESEARCH\n'
+}
+const T_STEPS = [
+  'id: main',
+  'title: Разработка',
+  'steps:',
+  '  - id: plan',
+  '    sub:',
+  '      - { id: docs, worker: docs-researcher }',
+  '  - id: research',
+  '    worker: docs-researcher',
+  '    deps: [plan]',
+  '  - id: other',
+  '    worker: docs-researcher',
+  '    deps: [research]',
+  ''
+].join('\n')
+const STEP_SCENE = { projectWorkerFiles: STEP_CARDS, projectTemplates: { 'main.workflow.yaml': T_STEPS } }
+
+test('папка шага: воркер шага берётся из `.orca/workers/<id шага>/` — у каждого шага своя карточка, остальное — общие', () =>
+  withWorker(async (worker) => {
+    const listed = await worker.request('template.list', { source: 'project', projectPath: PROJECT })
+    const t = listed.templates.find((x) => x.id === 'main')
+    assert.ok(t, 'шаблон main есть')
+    const by = Object.fromEntries(t.steps.map((st) => [st.id, st]))
+    assert.deepEqual([card(by.plan.sub, 'docs-researcher'), by.plan.sub[0].spec], [['claude', 'sonnet'], 'PLAN'], 'подшаг шага plan — карточка из plan/')
+    assert.deepEqual([by.research.agent, by.research.model, by.research.spec], ['codex', 'gpt-5', 'RESEARCH'], 'шаг research — из research/ (папка названа id шага)')
+    assert.deepEqual([by.other.agent, by.other.model, by.other.spec], ['antigravity', 'gemini-4-neon', 'COMMON'], 'папки other/ нет — общая')
+    assert.deepEqual([t.stepFolders, t.workersFolder], [['plan', 'research'], null], 'названы папки шагов, что заменили карточки; папки шаблона main нет')
+    assert.deepEqual(t.missingWorkers, [])
+  }, STEP_SCENE))
+
+test('папка шага сильнее папки шаблона: шаг без своей карточки берёт карточку шаблона, затем общую', () =>
+  withWorker(async (worker) => {
+    const listed = await worker.request('template.list', { source: 'project', projectPath: PROJECT })
+    const t = listed.templates.find((x) => x.id === 'research')
+    assert.ok(t, 'шаблон research есть')
+    const by = Object.fromEntries(t.steps.map((st) => [st.id, st]))
+    assert.deepEqual([by.plan.sub[0].agent, by.research.agent], ['claude', 'codex'], 'шаг plan — своя папка (сильнее папки шаблона); шаг research — research/')
+    assert.deepEqual([by.other.agent, by.other.spec], ['codex', 'RESEARCH'], 'папки other/ нет — карточка папки шаблона (id research)')
+    assert.deepEqual([t.stepFolders, t.workersFolder], [['plan', 'research'], 'research'])
+  }, { projectWorkerFiles: STEP_CARDS, projectTemplates: { 'research.workflow.yaml': T_STEPS.replace('id: main', 'id: research') } }))
+
+test('ран: каждому шагу — его карточка (папка шага → папка шаблона → общая); задачи и бриф это несут', () =>
+  withWorker(async (worker, host) => {
+    const job = await raiseProjectTemplate(worker, 'main')
+    assert.equal(job.status, 'done', job.error ?? '')
+    const auto = host.data().storage[`auto.${job.runId}`] as { tasks: Record<string, { stepId: string; agent: string; model: string | null }> }
+    const of = (id: string) => Object.values(auto.tasks).find((x) => x.stepId === id)
+    assert.deepEqual([of('docs')?.agent, of('docs')?.model], ['claude', 'sonnet'], 'подшаг шага plan')
+    assert.deepEqual([of('research')?.agent, of('research')?.model], ['codex', 'gpt-5'], 'шаг research')
+    assert.deepEqual([of('other')?.agent, of('other')?.model], ['antigravity', 'gemini-4-neon'], 'шаг other — общая')
+    const brief = briefOf(briefWrites(job.runId)[0] ?? '')
+    assert.ok(brief.includes('• docs — docs-researcher [запуск: --agent \'claude\' --model \'sonnet\']'), `подшаг шага plan — карточка plan/\n${brief}`)
+    assert.ok(brief.includes('2. research (воркер docs-researcher; запуск воркера: --agent \'codex\' --model \'gpt-5\''), 'шаг research — карточка research/')
+    assert.ok(brief.includes('3. other (воркер docs-researcher; запуск воркера: --agent \'antigravity\' --model \'gemini-4-neon\''), 'шаг other — общая')
+  }, STEP_SCENE))
+
+test('редактору отдаются все карточки проекта, включая затемнённые: карточку шага он ищет в папке шага сам', () =>
+  withWorker(async (worker) => {
+    const answer = await worker.request('workers.listSmart', { slugs: ['docs-researcher'] })
+    assert.deepEqual((answer.all ?? []).map((c) => c.file).sort(), ['docs-researcher.yaml', 'plan/docs-researcher.yaml', 'research/docs-researcher.yaml'], 'все три файла одного слага')
+    assert.deepEqual(answer.shadowed.map((c) => c.file), ['plan/docs-researcher.yaml', 'research/docs-researcher.yaml'])
+  }, STEP_SCENE))
+
+test('удаление: занята карточка, на которой работает хоть один шаг — один слаг в трёх папках, и все три заняты', () =>
+  withWorker(async (worker) => {
+    for (const file of ['plan/docs-researcher.yaml', 'research/docs-researcher.yaml', 'docs-researcher.yaml']) {
+      // (каждый из трёх файлов занят своим шагом)
+      await assert.rejects(() => worker.request('workers.delete', { projectPath: PROJECT, slug: 'docs-researcher', file }), /используется шаблоном main\.workflow\.yaml/)
+    }
+    assert.ok(!spawned().some((c) => c.includes('rm -f')), 'ничего не удалено')
+  }, STEP_SCENE))
+
+test('удаление: общая карточка, на которой не работает ни один шаг, свободна', () =>
+  withWorker(async (worker) => {
+    await worker.request('workers.delete', { projectPath: PROJECT, slug: 'docs-researcher', file: 'docs-researcher.yaml' })
+    assert.ok(spawned().some((c) => c.includes('rm -f') && c.includes('/.orca/workers/docs-researcher.yaml') && !c.includes('/workers/plan/') && !c.includes('/workers/research/')), 'удалена только общая')
+  }, { projectWorkerFiles: STEP_CARDS, projectTemplates: { 'main.workflow.yaml': T_STEPS.replace("  - id: other\n    worker: docs-researcher\n    deps: [research]\n", '') } }))
+
+test('копия шаблона в библиотеку: карточки каждого шага — те, что пойдут в ран, со своими папками', () =>
+  withWorker(async (worker) => {
+    await worker.request('template.copy', { from: 'project', to: 'library', templateId: 'main', fromProjectPath: PROJECT, toProjectPath: null })
+    const copies = spawned().filter((c) => c.includes('cp ') && c.includes('/.orca/workers/'))
+    const lib = OWN.replace(/\/workflows$/, '') + '/workers'
+    for (const rel of ['plan/docs-researcher.yaml', 'research/docs-researcher.yaml', 'docs-researcher.yaml']) {
+      assert.ok(copies.some((c) => c.includes(`${PROJECT}/.orca/workers/${rel}`) && c.includes(`${lib}/${rel}`)), `${rel} скопирован с тем же путём\n${copies.join('\n')}`)
+    }
+  }, { ...STEP_SCENE, settings: { libraryDir: '~/my-templates/workflows' }, library: { own: [OWN] } }))
+
 test('удаление карточки: занята та, что действует для шаблона — с папкой это карточка папки, а не одноимённая общая', () =>
   withWorker(async (worker) => {
     // (карточка из папки флоу занята)

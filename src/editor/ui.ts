@@ -196,6 +196,15 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
   let spError: string | null = null
   /** Файлы проекта, проигравшие одноимённой карточке того же каталога: на диске есть, не действуют. */
   let shadowedCards: Array<{ file: string; by: string }> = []
+  /** Все карточки проекта по файлам, включая затемнённые: карточка шага ищется в папке шага,
+   *  а она почти всегда затемнена одноимённой общей. */
+  let cardsByFile: Map<string, Sp> = new Map()
+  /** Карточка, которая пойдёт в ран для воркера шага (или его подшага): сперва папка шага
+   *  (`.orca/workers/<id шага>/<слаг>.yaml`), затем карточки флоу из `specialists`. */
+  function cardFor(stepId: string, slug: string | null | undefined): Sp | undefined {
+    if (!slug) return undefined
+    return cardsByFile.get(`${stepId}/${slug}.yaml`) ?? specialists.find((sp) => sp.slug === slug)
+  }
   const request = <T>(name: string, input: unknown, timeoutMs = 30000): Promise<T> =>
     orca.plugin.request(name, input as never, { timeoutMs }) as Promise<T>
   async function loadSpecialists(): Promise<void> {
@@ -210,18 +219,22 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
       const slugs = graph.steps.flatMap((st) => [st.specialist ?? '', ...(st.sub ?? []).map((c) => c.specialist ?? '')]).filter(Boolean)
       // Папка флоу — явная (`workers`) или названная id шаблона: воркер подменяет одноимённые
       // карточки карточками из неё.
-      const answer = await request<{ workers: Sp[]; projectPath: string | null; shadowed?: Array<{ file: string; by: string }> }>('workers.listSmart', { slugs, workers: graph.workers || graph.id || undefined }, 60000)
+      const answer = await request<{ workers: Sp[]; projectPath: string | null; shadowed?: Array<{ file: string; by: string }>; all?: Sp[] }>('workers.listSmart', { slugs, workers: graph.workers || graph.id || undefined }, 60000)
       specialists = answer.workers ?? []
       shadowedCards = answer.shadowed ?? []
+      cardsByFile = new Map((answer.all ?? specialists).map((sp) => [sp.file ?? `${sp.slug}.yaml`, sp]))
       if (answer.projectPath) projectPath = answer.projectPath
       if (specialists.length === 0) spError = `карточки не нашлись по слагам шаблона (${slugs.join(', ') || 'шаблон без воркеров'})`
     } catch (e) {
       specialists = []
       shadowedCards = []
+      cardsByFile = new Map()
       spError = 'воркеры не загрузились: ' + (e instanceof Error ? e.message : String(e)) +
         ' — если редактор был открыт до обновления плагина, закрой вкладку и открой файл заново'
     }
-    renderInspector()
+    // Карточки приходят после первой отрисовки: перерисовать и холст — иначе на блоках
+    // оставалось «нет карточки» (а с папками шагов — агент чужой карточки) до первого клика.
+    render()
   }
   void loadSpecialists()
 
@@ -391,14 +404,38 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
       applyFilter()
     })
     panel.append(search, count)
-    // Папка флоу — явная (`workers`) или названная id шаблона; строка — только когда папка
-    // действительно заменила хоть одну карточку.
+    // Действующие карточки — те, что пойдут в ран: у каждого шага своя (папка шага → карточки
+    // флоу → общие); один слаг в разных шагах может разрешаться разными карточками, поэтому
+    // различаем их по файлу. Карточка из папки подсвечивается, и в подсказке сказано, чья она.
+    const acting: Sp[] = []
+    const keep = (sp: Sp | undefined): void => {
+      if (sp && !acting.some((x) => (x.file ?? x.slug) === (sp.file ?? sp.slug))) acting.push(sp)
+    }
+    const ownerOfFile = new Map<string, string>()
     const flowFolder = graph.workers || graph.id
-    if (specialists.some((sp) => sp.file === `${flowFolder}/${sp.slug}.yaml`)) {
+    const folderNotes: string[] = []
+    for (const step of graph.steps) {
+      for (const unit of [step, ...step.sub]) {
+        const sp = cardFor(step.id, unit.specialist)
+        keep(sp)
+        if (sp && sp.file === `${step.id}/${sp.slug}.yaml`) {
+          ownerOfFile.set(sp.file, `шага ${step.id}`)
+          if (!folderNotes.includes(`шаг ${step.id} — папка ${step.id}/`)) folderNotes.push(`шаг ${step.id} — папка ${step.id}/`)
+        }
+      }
+    }
+    for (const sp of specialists) {
+      keep(sp)
+      if (sp.file === `${flowFolder}/${sp.slug}.yaml`) {
+        ownerOfFile.set(sp.file, 'флоу')
+        if (!folderNotes.includes(`флоу — папка ${flowFolder}/`)) folderNotes.push(`флоу — папка ${flowFolder}/${graph.workers ? '' : ' (по умолчанию: названа id шаблона)'}`)
+      }
+    }
+    if (folderNotes.length > 0) {
       const note = document.createElement('div')
       note.className = 'sp-only-unfiltered'
       note.style.cssText = 'font-size:11px;color:var(--orca-muted-foreground);margin:0 0 6px'
-      note.textContent = `Воркеры этого флоу — из папки ${flowFolder}/${graph.workers ? '' : ' (по умолчанию: она названа id шаблона)'}: её одноимённые карточки заменяют общие`
+      note.textContent = `Воркеры берутся из папок: ${folderNotes.join('; ')} — их одноимённые карточки заменяют общие`
       panel.append(note)
     }
 
@@ -419,11 +456,11 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
     const byName = (x: Sp, y: Sp): number => x.slug.localeCompare(y.slug, 'ru', { sensitivity: 'base', numeric: true })
     // Порядок карточек: координатор (активная первая) → воркеры этого воркфлоу в порядке
     // использования → остальные карточки проекта по алфавиту.
-    const coordinators = specialists
+    const coordinators = acting
       .filter((sp) => isCoordinatorSlug(sp.slug))
       .sort((x, y) => Number(y.slug === activeCard) - Number(x.slug === activeCard) || byName(x, y))
     const stepWorkers = orderWorkers(
-      specialists.filter((sp) => !isCoordinatorSlug(sp.slug)),
+      acting.filter((sp) => !isCoordinatorSlug(sp.slug)),
       workerSlugsOf(graph)
     )
 
@@ -459,10 +496,10 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
       const folder = (sp.file ?? '').split('/').slice(0, -1).join('/')
       if (folder !== '') {
         const place = document.createElement('span')
-        const bound = folder === flowFolder && sp.file === `${flowFolder}/${sp.slug}.yaml`
-        place.className = `tag${bound ? ' accent' : ''}`
+        const owner = ownerOfFile.get(sp.file ?? '')
+        place.className = `tag${owner ? ' accent' : ''}`
         place.textContent = `${folder}/`
-        place.title = `файл карточки: .orca/workers/${sp.file}${bound ? '; для этого флоу она заменяет одноимённую общую' : ''}`
+        place.title = `файл карточки: .orca/workers/${sp.file}${owner ? `; для ${owner} этого флоу она заменяет одноимённую общую` : ''}`
         row.append(place)
       }
       if (tag) {
@@ -550,13 +587,15 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
       const box = section('Остальные карточки проекта', 'В открытом шаблоне не используются; по алфавиту.')
       for (const sp of stepWorkers.rest) appendCard(sp, box)
     }
-    if (shadowedCards.length > 0) {
+    // Карточка из папки шага или флоу для этого шаблона действует — в «не действуют» не попадает.
+    const idle = shadowedCards.filter((c) => !ownerOfFile.has(c.file))
+    if (idle.length > 0) {
       // Одноимённые файлы, проигравшие корневой карточке: молча лежат на диске. Человек должен
       // знать, что они есть и не действуют, — иначе правит не тот файл.
       const note = document.createElement('div')
       note.className = 'wfv-hint sp-only-unfiltered'
       note.style.marginTop = '10px'
-      note.textContent = `Не действуют — скрыты одноимёнными карточками: ${shadowedCards.map((c) => `${c.file} (за ${c.by})`).join(', ')}. Удалите или переименуйте.`
+      note.textContent = `Не действуют — скрыты одноимёнными карточками: ${idle.map((c) => `${c.file} (за ${c.by})`).join(', ')}. Удалите или переименуйте.`
       panel.append(note)
     }
     applyFilter()
@@ -897,7 +936,7 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
       sub.setAttribute('class', 'sub')
       sub.setAttribute('x', '10')
       sub.setAttribute('y', '38')
-      const card = step.specialist ? specialists.find((sp) => sp.slug === step.specialist) : undefined
+      const card = cardFor(step.id, step.specialist)
       sub.textContent = step.specialist
         ? (card ? `${step.specialist} · ${card.agent}${card.model ? ' · ' + card.model : ''}` : `${step.specialist} · нет карточки`)
         : step.agent
@@ -981,7 +1020,7 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
         t2.setAttribute('class', 'sub')
         t2.setAttribute('x', '10')
         t2.setAttribute('y', '34')
-        const childCard = child.specialist ? specialists.find((sp) => sp.slug === child.specialist) : undefined
+        const childCard = cardFor(step.id, child.specialist)
       t2.textContent = child.specialist
         ? (childCard ? `${child.specialist} · ${childCard.agent}${childCard.model ? ' · ' + childCard.model : ''}` : `${child.specialist} · нет карточки`)
         : child.agent ?? '?'
@@ -1179,7 +1218,7 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
         if (child.specialist) child.agent = null
         push()
       }))
-      const childCard = child.specialist ? specialists.find((sp) => sp.slug === child.specialist) : undefined
+      const childCard = cardFor(parent.id, child.specialist)
       inspector.append(comboField('Агент (если без воркера)', child.agent ?? '', agentOptions, (v) => {
         child.agent = v.trim() === '' ? null : v.trim()
         if (child.agent) child.specialist = null
@@ -1239,7 +1278,7 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
       if (step.specialist) step.agent = null // либо specialist, либо agent
       push()
     }))
-    const sc = step.specialist ? specialists.find((sp) => sp.slug === step.specialist) : undefined
+    const sc = cardFor(step.id, step.specialist)
     const scHint = document.createElement('div')
     scHint.style.cssText = 'font-size:10.5px;color:var(--orca-muted-foreground);margin:-4px 0 4px'
     scHint.textContent = sc ? `карточка: ${sc.agent}${sc.model ? ' · ' + sc.model : ''}${sc.effort ? ' · effort ' + sc.effort : ''}` : (step.specialist ? 'карточка воркера не найдена' : '')
@@ -1265,7 +1304,7 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
       inspector.append(subHint)
     }
     void loadCatalogModels()
-    const stepSpecialistForEffort = specialists.find((sp) => sp.slug === step.specialist)
+    const stepSpecialistForEffort = cardFor(step.id, step.specialist)
     inspector.append(comboField('Модель (опц.) — каталог', step.model ?? '', () => modelOptions(step.agent ?? stepSpecialistForEffort?.agent), (v) => { step.model = v.trim() === '' ? null : v.trim(); push() }, sc && !step.model && sc.model ? sc.model : ''))
     inspector.append(comboField('Effort (только с моделью)', step.effort ?? '', () => effortsFor(step.agent ?? stepSpecialistForEffort?.agent, step.model ?? (sc && !step.model && sc.model ? sc.model : null)), (v) => { step.effort = v.trim() === '' ? null : v.trim(); push() }, sc && !step.effort && sc.effort ? sc.effort : ''))
     inspector.append(comboField('Fallback — агенты при провале (через запятую вводится вручную)', step.fallback.join(', '), agentOptions, (v) => {

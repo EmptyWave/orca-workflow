@@ -178,6 +178,19 @@ test('workers (папка карточек флоу): декодируется, 
   assert.ok(String(bad.parseError).includes('workers "../etc": ожидалась папка карточек внутри .orca/workers'), bad.parseError ?? '')
 })
 
+test('orderWorkers: карточки различаются по файлу — один слаг из разных папок идёт обеими строками', () => {
+  const cards = [
+    { slug: 'docs-researcher', file: 'plan/docs-researcher.yaml' },
+    { slug: 'planner', file: 'planner.yaml' },
+    { slug: 'docs-researcher', file: 'docs-researcher.yaml' }
+  ]
+  const { used, rest } = orderWorkers(cards, ['docs-researcher'])
+  assert.deepEqual(used.map((c) => c.file), ['plan/docs-researcher.yaml', 'docs-researcher.yaml'], 'обе действующие карточки слага — в порядке списка')
+  assert.deepEqual(rest.map((c) => c.slug), ['planner'])
+  const legacy = orderWorkers([{ slug: 'a' }, { slug: 'b' }], ['b'])
+  assert.deepEqual(legacy.used.map((c) => c.slug), ['b'], 'карточки без файла различаются по слагу, как раньше')
+})
+
 test('modelsForAgent: полю «модель» — только модели агента шага, без чужих и повторов', () => {
   const catalog = [
     { id: 'opus', agent: 'claude' },

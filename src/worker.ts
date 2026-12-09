@@ -1594,6 +1594,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           error: null,
           workers: parsed.workers,
           workersFolder: null,
+          stepFolders: [],
           missingWorkers: [],
           coordinator: null,
           coordinatorGeneral: null
@@ -1627,25 +1628,31 @@ export default function activate(orca: OrcaWorkerApi): void {
       const folder = workerFolderOf(template)
       const specialists = bindWorkerFolder(folder, common, every)
       template.workersFolder = specialists.some((card) => card.file === `${folder}/${card.slug}.yaml`) ? folder : null
-      const resolved = resolveSteps(template, specialists, {})
+      const resolved = resolveSteps(template, specialists, {}, every)
       template.steps = resolved
-      const known = new Set(specialists.map((sp) => sp.slug))
-      const missingAndFound = [...resolved, ...resolved.flatMap((st) => st.sub ?? [])].filter((st) => st.specialist !== null && st.specialist !== undefined)
-      const missing = missingAndFound
-        .filter((st) => !known.has(st.specialist as string) && !st.agent)
-        .map((st) => st.specialist as string)
+      // Карточку каждого воркера ищем там же, где её ищет ран: папка шага → карточки шаблона.
+      const missing: string[] = []
+      const library: string[] = []
+      const stepFolders: string[] = []
+      for (const step of resolved) {
+        const cards = stepCards(step, specialists, every)
+        if (cards.some((card) => card.file === `${step.id}/${card.slug}.yaml`)) stepFolders.push(step.id)
+        for (const unit of [step, ...(step.sub ?? [])] as Array<{ specialist?: string | null; agent?: string | null }>) {
+          if (!unit.specialist) continue
+          const card = cards.find((c) => c.slug === unit.specialist)
+          if (!card && !unit.agent) missing.push(unit.specialist)
+          if (card?.origin === 'library') library.push(unit.specialist)
+        }
+      }
       template.missingWorkers = [...new Set(missing)]
+      template.stepFolders = stepFolders
       // Карточка координатора шаблона (агент, модель, effort) — панель подписывает ею «по карточке».
       template.coordinator = coordinatorCard(coordinatorFor(template.id, specialists))
       // Общая карточка — отдельным полем: в форме на неё можно переключиться, не потеряв её промпт.
       template.coordinatorGeneral = coordinatorCard(specialists.find((sp) => sp.slug === 'coordinator'))
       // Проектный шаблон: воркеры, у которых нет карточки в проекте, работают библиотечной —
       // панель называет их, чтобы подмена не была тайной.
-      const originOf = new Map(specialists.map((sp) => [sp.slug, sp.origin]))
-      template.libraryWorkers =
-        source === 'project'
-          ? [...new Set(missingAndFound.filter((st) => st.specialist && originOf.get(st.specialist) === 'library').map((st) => st.specialist as string))]
-          : []
+      template.libraryWorkers = source === 'project' ? [...new Set(library)] : []
     }
     // Resolve specFile contents in one more round-trip when any template uses them.
     const specDirs = Object.keys(specFiles)
@@ -1813,12 +1820,21 @@ export default function activate(orca: OrcaWorkerApi): void {
     return bound
   }
 
+  /** Карточки воркеров шага: сначала его собственная папка — `<id шага>/<слаг>.yaml` (по ТЗ),
+   *  затем те, что действуют для шаблона (`base`). */
+  function stepCards(step: { id: string }, base: WfSpecialist[], every: WfSpecialist[]): WfSpecialist[] {
+    return bindWorkerFolder(step.id, base, every)
+  }
+
   /** Карточки для шаблона: общие (проект побеждает библиотеку, менее вложенный файл — более
-   *  вложенный) и, если у шаблона задана папка `workers`, — с подменой из неё. */
-  async function templateCards(template: { id: string; workers?: string | null }, projectPath: string | null): Promise<WfSpecialist[]> {
+   *  вложенный) и с подменой из папки шаблона — явной (`workers`) или названной его id. */
+  async function templateCards(
+    template: { id: string; workers?: string | null },
+    projectPath: string | null
+  ): Promise<{ cards: WfSpecialist[]; every: WfSpecialist[] }> {
     const every: WfSpecialist[] = []
     const cards = await loadSpecialists(projectPath, false, [], every)
-    return bindWorkerFolder(workerFolderOf(template), cards, every)
+    return { cards: bindWorkerFolder(workerFolderOf(template), cards, every), every }
   }
 
   /** Файл карточки внутри каталога воркеров. `file` — путь существующей карточки относительно
@@ -1833,10 +1849,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     return `${root}/${rel}`
   }
 
-  /** Resolves `specialist:` references into agent/model/spec, in steps and sub-children. */
-  function resolveSteps(template: WfTemplate, specialists: WfSpecialist[], specs: Record<string, string>): WfStep[] {
-    const bySlug = new Map(specialists.map((s) => [s.slug, s]))
+  /** Resolves `specialist:` references into agent/model/spec, in steps and sub-children.
+   *  Карточка воркера шага — сперва из папки шага (`.orca/workers/<id шага>/<слаг>.yaml`), затем
+   *  из карточек шаблона (`base`: папка шаблона уже учтена), затем общие. Папка шага названа его
+   *  id — так шаги «план», «тесты», «код-ревью» разработки держат своих воркеров каждый у себя,
+   *  а одноимённые карточки других шагов и общие их не подменяют. */
+  function resolveSteps(template: WfTemplate, base: WfSpecialist[], specs: Record<string, string>, every: WfSpecialist[] = []): WfStep[] {
     const resolveUnit = (
+      bySlug: Map<string, WfSpecialist>,
       specialist: string | null,
       agent: string | null,
       model: string | null,
@@ -1860,10 +1880,11 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
     return template.steps.map((step) => {
-      const own = resolveUnit(step.specialist, step.agent, step.model, step.effort, step.fallback ?? [], step.spec, step.specFile)
+      const bySlug = new Map(stepCards(step, base, every).map((c) => [c.slug, c]))
+      const own = resolveUnit(bySlug, step.specialist, step.agent, step.model, step.effort, step.fallback ?? [], step.spec, step.specFile)
       const sub = (step.sub ?? []).map((child) => ({
         ...child,
-        ...resolveUnit(child.specialist, child.agent, child.model, child.effort, child.fallback ?? [], child.spec, child.specFile)
+        ...resolveUnit(bySlug, child.specialist, child.agent, child.model, child.effort, child.fallback ?? [], child.spec, child.specFile)
       }))
       return { ...step, ...own, sub }
     })
@@ -1977,7 +1998,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         // Карточки читаются ДО run-create: отсутствующий воркер или битая карточка
         // координатора — ошибка конфигурации, ран с ней не создаём (иначе в истории
         // остаётся пустой ран без задач).
-        const specialists = await templateCards(template, input.projectPath)
+        const { cards: specialists, every } = await templateCards(template, input.projectPath)
         const coordinator = coordinatorCardChecked(template.id, specialists)
         // Кем запускать координатора: явный выбор в форме сильнее карточки (coordinatorLaunch).
         const storedAgent = await orca.settings.get('defaultAgent')
@@ -2017,7 +2038,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
         const dir = await workflowsDir(input.source, input.projectPath)
         const specs = specPaths.size > 0 ? await readFiles(dir, [...specPaths]) : {}
-        const resolved = resolveSteps(template, specialists, specs)
+        const resolved = resolveSteps(template, specialists, specs, every)
         const { units, blockWatches } = materialize(resolved)
         const taskOf = new Map<string, string>()
         for (const unit of topoUnits(units)) {
@@ -2923,10 +2944,15 @@ export default function activate(orca: OrcaWorkerApi): void {
           // внутри каталога сохраняется, чтобы в библиотеке шаблон нашёл их там же.
           // Раньше читалось несуществующее поле шага `worker` (в модели — `specialist`), и
           // карточки не копировались вовсе.
-          const cards = await templateCards(template, projRoot)
-          const sources = [...slugs]
-            .map((slug) => cards.find((card) => card.slug === slug && card.origin === 'project' && !card.error))
-            .filter((card): card is WfSpecialist => card !== undefined)
+          const { cards, every } = await templateCards(template, projRoot)
+          const sources: WfSpecialist[] = []
+          for (const step of template.steps) {
+            const cardsOfStep = bindWorkerFolder(step.id, cards, every)
+            for (const unit of [step, ...(step.sub ?? [])] as Array<{ specialist?: string | null }>) {
+              const card = unit.specialist ? cardsOfStep.find((c) => c.slug === unit.specialist && c.origin === 'project' && !c.error) : undefined
+              if (card && !sources.some((known) => known.file === card.file)) sources.push(card)
+            }
+          }
           if (sources.length > 0) {
             await bridge.run(`mkdir -p ${shellPath(libWorkers)}`)
             for (const card of sources) {
@@ -3143,7 +3169,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     } catch {
       // репозитории недоступны — обойдёмся фокусным
     }
-    let best: { path: string; workers: WfSpecialist[]; score: number; shadowed: ShadowedCard[] } | null = null
+    let best: { path: string; workers: WfSpecialist[]; score: number; shadowed: ShadowedCard[]; every: WfSpecialist[] } | null = null
     for (const path of candidates) {
       let workers: WfSpecialist[]
       const shadowed: ShadowedCard[] = []
@@ -3160,11 +3186,12 @@ export default function activate(orca: OrcaWorkerApi): void {
       const bound = new Set(every.filter((card) => folder && card.file === `${folder}/${card.slug}.yaml`).map((card) => card.file))
       const stillShadowed = shadowed.filter((card) => !bound.has(card.file))
       const score = wanted.length === 0 ? 0 : wanted.filter((slug) => workers.some((w) => w.slug === slug)).length
-      if (!best || score > best.score) best = { path, workers, score, shadowed: stillShadowed }
+      if (!best || score > best.score) best = { path, workers, score, shadowed: stillShadowed, every }
       if (best.score === wanted.length) break
     }
-    if (!best) return { workers: [], projectPath: null, shadowed: [] }
-    return { workers: best.workers, projectPath: best.path, shadowed: best.shadowed }
+    if (!best) return { workers: [], projectPath: null, shadowed: [], all: [] }
+    // `all` — все карточки проекта, включая затемнённые: редактор сам ищет карточку шага в его папке.
+    return { workers: best.workers, projectPath: best.path, shadowed: best.shadowed, all: best.every }
   })
 
   orca.panels.handle('workers.list', async ({ projectPath }) => {
@@ -3230,8 +3257,14 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
       try {
         const template = parseTemplate(file.replace(/\.yaml$/, ''), parseYaml(raw))
-        const refers = [...template.steps, ...template.steps.flatMap((st) => st.sub ?? [])].some((st) => st.specialist === slug)
-        const uses = refers && bindWorkerFolder(workerFolderOf(template), common, every).some((card) => card.slug === slug && card.file === relCard)
+        const templateCardsHere = bindWorkerFolder(workerFolderOf(template), common, every)
+        let uses = false
+        for (const step of template.steps) {
+          const cards = stepCards(step, templateCardsHere, every)
+          for (const unit of [step, ...(step.sub ?? [])] as Array<{ specialist?: string | null }>) {
+            if (unit.specialist === slug && cards.some((card) => card.slug === slug && card.file === relCard)) uses = true
+          }
+        }
         if (uses) throw new BridgeError(`специалиста «${slug}» используется шаблоном ${file} — сначала убери его из шаблона`, 'cli_error')
       } catch (error) {
         if (error instanceof BridgeError) throw error
@@ -3273,8 +3306,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       try { template = await loadTemplate('library', null, templateId) } catch { template = null }
     }
     if (!template) throw new BridgeError(`шаблон "${templateId}" не найден ни в проекте, ни в библиотеке`, 'cli_error')
-    const specialists = await templateCards(template, projectPath)
-    const resolved = resolveSteps(template, specialists, {})
+    const { cards: specialists, every } = await templateCards(template, projectPath)
+    const resolved = resolveSteps(template, specialists, {}, every)
     const objective = typeof meta?.objective === 'string' ? meta.objective : ''
     const coordinator = coordinatorCardChecked(template.id, specialists)
     // Агент и модель из формы подъёма — те же, что при подъёме: шагам того же агента без своей
