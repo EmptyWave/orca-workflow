@@ -7,6 +7,9 @@ import { parseYaml } from '../yaml'
 export type WfGraph = {
   id: string
   title: string
+  /** Папка карточек воркеров этого флоу (в `.orca/workers`): одноимённая карточка из неё
+   *  заменяет общую; своей нет — работает общая. Пусто — только общие карточки. */
+  workers: string
   steps: WfStep[]
   /** Node positions the editor drags to; absent ids get autoLayout. */
   layout: Record<string, { x: number; y: number }>
@@ -21,7 +24,7 @@ export const NODE_H = 68
 export const SUB_GAP_X = 70
 
 export function emptyGraph(): WfGraph {
-  return { id: '', title: '', steps: [], layout: {}, parseError: null, raw: '' }
+  return { id: '', title: '', workers: '', steps: [], layout: {}, parseError: null, raw: '' }
 }
 
 const LAYOUT_RE = /^#\s*workflow-view:\s*layout\s+(.+)$/m
@@ -48,6 +51,7 @@ export function decode(text: string): WfGraph {
   return {
     id: parsed.id,
     title: parsed.title,
+    workers: parsed.workers ?? '',
     steps: parsed.steps,
     layout: readLayoutComment(text),
     parseError: null,
@@ -139,6 +143,7 @@ export function emit(graph: WfGraph): string {
   if (positioned.length > 0) lines.push(`# workflow-view: layout ${positioned.join('; ')}`)
   lines.push(`id: ${graph.id || 'workflow'}`)
   lines.push(`title: ${yamlScalar(graph.title || graph.id || 'Воркфлоу')}`)
+  if (graph.workers) lines.push(`workers: ${graph.workers}`)
   lines.push('steps:')
   for (const step of topoSortSteps(graph.steps)) {
     lines.push(`  - id: ${step.id}`)
@@ -316,5 +321,5 @@ export function mergeGraphs(base: WfGraph, outside: WfGraph, mine: WfGraph): WfG
     }
   }
   const layout = { ...outside.layout, ...mine.layout }
-  return { id: mine.id || outside.id, title: mine.title || outside.title, steps: merged, layout, parseError: null, raw: '' }
+  return { id: mine.id || outside.id, title: mine.title || outside.title, workers: mine.workers || outside.workers || '', steps: merged, layout, parseError: null, raw: '' }
 }

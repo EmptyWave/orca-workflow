@@ -160,6 +160,24 @@ test('on_skip: editor keeps the field on emit; validate mirrors the parser rules
   assert.deepEqual(merged.steps.find((s) => s.id === 'dev')?.onSkip, { goto: 'plan' }, 'mergeGraphs несёт on_skip')
 })
 
+test('workers (папка карточек флоу): декодируется, переживает emit и слияние; пустая — не пишется в файл', () => {
+  const withFolder = YAML.replace("title: 'Демо'", "title: 'Демо'\nworkers: research")
+  const graph = decode(withFolder)
+  assert.equal(graph.parseError, null, graph.parseError ?? '')
+  assert.equal(graph.workers, 'research')
+  const text = emit(graph)
+  assert.ok(text.includes('\nworkers: research\n'), `emit пишет папку в файл\n${text}`)
+  assert.equal(parseTemplate('t', parseYaml(text)).workers, 'research', 'файл редактора проходит схему')
+  assert.equal(decode(text).workers, 'research')
+  assert.equal(decode(YAML).workers, '', 'без поля — пустая')
+  assert.ok(!emit(decode(YAML)).includes('workers:'), 'пустая папка — строки в файле нет')
+  const mine = decode(YAML)
+  mine.workers = 'research'
+  assert.equal(mergeGraphs(decode(YAML), decode(YAML), mine).workers, 'research', 'mergeGraphs несёт папку')
+  const bad = decode("id: demo\ntitle: 'Демо'\nworkers: ../etc\nsteps:\n  - { id: a, agent: claude, spec: x }\n")
+  assert.ok(String(bad.parseError).includes('workers "../etc": ожидалась папка карточек внутри .orca/workers'), bad.parseError ?? '')
+})
+
 test('modelsForAgent: полю «модель» — только модели агента шага, без чужих и повторов', () => {
   const catalog = [
     { id: 'opus', agent: 'claude' },

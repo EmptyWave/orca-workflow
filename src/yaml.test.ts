@@ -117,6 +117,19 @@ test('swarm в карточке: enable и limit читаются вложенн
   assert.equal(off.swarm, undefined, 'без swarm рой выключен')
 })
 
+test('workers: папка карточек флоу — необязательный путь внутри .orca/workers', () => {
+  const base = 'id: t\ntitle: T\nsteps:\n  - { id: a, worker: coder }\n'
+  const withWorkers = (value: string): ReturnType<typeof parseYaml> => parseYaml(base.replace('title: T', `title: T\nworkers: ${value}`))
+  assert.equal(parseTemplate('t', parseYaml(base)).workers, null, 'нет поля — только общие карточки')
+  assert.equal(parseTemplate('t', withWorkers('research')).workers, 'research')
+  assert.equal(parseTemplate('t', withWorkers('research/claude')).workers, 'research/claude', 'вложенная папка')
+  for (const bad of ['../etc', '/abs', 'a/../b', 'research/', "'my cards'"]) {
+    // («${bad}» — не папка)
+    assert.throws(() => parseTemplate('t', withWorkers(bad)), new RegExp(`workers .*: ожидалась папка карточек внутри \\.orca\\/workers`))
+  }
+  assert.throws(() => parseTemplate('t', withWorkers('[a, b]')), /workers: ожидалась строка/) // список — не папка
+})
+
 test('воркеры: только worker:, specialist больше не читается', () => {
   const good = parseTemplate('t', parseYaml('id: t\ntitle: T\nsteps:\n  - { id: a, worker: coder }\n'))
   assert.equal(good.steps[0].specialist, 'coder')

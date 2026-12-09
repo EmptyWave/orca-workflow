@@ -74,6 +74,7 @@ const STYLE = `
 .wfv-head input{font:13px inherit;padding:3px 8px;border:1px solid var(--orca-input);border-radius:var(--orca-radius);background:var(--orca-background);color:var(--orca-foreground)}
 .wfv-head .title{flex:1;font-weight:600}
 .wfv-head .ident{width:150px;font-family:ui-monospace,monospace;font-size:12px}
+.wfv-head .folder{width:150px;font-family:ui-monospace,monospace;font-size:12px}
 .wfv-head .cap{font-size:11px;color:var(--orca-muted-foreground)}
 `
 
@@ -207,7 +208,8 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
     }
     try {
       const slugs = graph.steps.flatMap((st) => [st.specialist ?? '', ...(st.sub ?? []).map((c) => c.specialist ?? '')]).filter(Boolean)
-      const answer = await request<{ workers: Sp[]; projectPath: string | null; shadowed?: Array<{ file: string; by: string }> }>('workers.listSmart', { slugs }, 60000)
+      // Папка флоу (`workers`): воркер подменяет одноимённые карточки карточками из неё.
+      const answer = await request<{ workers: Sp[]; projectPath: string | null; shadowed?: Array<{ file: string; by: string }> }>('workers.listSmart', { slugs, workers: graph.workers || undefined }, 60000)
       specialists = answer.workers ?? []
       shadowedCards = answer.shadowed ?? []
       if (answer.projectPath) projectPath = answer.projectPath
@@ -263,10 +265,27 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
     graph.id = clean
     push()
   })
-  head.append(titleCap, titleInput, idCap, idInput)
+  // Папка карточек этого флоу (поле `workers`): у двух шаблонов с одними слагами — разные карточки.
+  const FOLDER_RE = /^[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*$/
+  const folderCap = document.createElement('span')
+  folderCap.className = 'cap'
+  folderCap.textContent = 'воркеры'
+  const folderInput = document.createElement('input')
+  folderInput.className = 'folder'
+  folderInput.placeholder = 'папка (опц.)'
+  folderInput.title = 'Папка с карточками воркеров этого флоу в .orca/workers: одноимённая карточка из неё заменяет общую, своей нет — работает общая. Пусто — только общие карточки.'
+  folderInput.addEventListener('input', () => {
+    const clean = folderInput.value.trim().replace(/^\/+|\/+$/g, '').replace(/[^A-Za-z0-9_/-]/g, '').replace(/\/{2,}/g, '/')
+    if (clean === graph.workers) return
+    graph.workers = FOLDER_RE.test(clean) ? clean : ''
+    push()
+    void loadSpecialists()
+  })
+  head.append(titleCap, titleInput, idCap, idInput, folderCap, folderInput)
   function syncHead(): void {
     if (document.activeElement !== titleInput) titleInput.value = graph.title
     if (document.activeElement !== idInput) idInput.value = graph.id
+    if (document.activeElement !== folderInput) folderInput.value = graph.workers
   }
   let yamlPre: HTMLPreElement | null = null
   function toggleYaml(): void {
@@ -369,6 +388,13 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
       applyFilter()
     })
     panel.append(search, count)
+    if (graph.workers) {
+      const note = document.createElement('div')
+      note.className = 'sp-only-unfiltered'
+      note.style.cssText = 'font-size:11px;color:var(--orca-muted-foreground);margin:0 0 6px'
+      note.textContent = `Воркеры этого флоу — из папки ${graph.workers}/: её одноимённые карточки заменяют общие`
+      panel.append(note)
+    }
 
     // Карточки координатора — отдельной секцией наверху: шаги их не ссылаются, и в общем списке
     // они не отличимы от воркеров. Активная для открытого шаблона — coordinator-<id>, без неё — общая.
@@ -427,9 +453,10 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
       const folder = (sp.file ?? '').split('/').slice(0, -1).join('/')
       if (folder !== '') {
         const place = document.createElement('span')
-        place.className = 'tag'
+        const bound = folder === graph.workers && sp.file === `${graph.workers}/${sp.slug}.yaml`
+        place.className = `tag${bound ? ' accent' : ''}`
         place.textContent = `${folder}/`
-        place.title = `файл карточки: .orca/workers/${sp.file}`
+        place.title = `файл карточки: .orca/workers/${sp.file}${bound ? '; для этого флоу она заменяет одноимённую общую' : ''}`
         row.append(place)
       }
       if (tag) {
@@ -777,6 +804,9 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
   }
 
   function render(): void {
+    // Шапка — тоже рендер: при открытии и замене документа поля «название», «id» и «воркеры»
+    // раньше оставались пустыми до первого изменения (их заполнял только push()).
+    syncHead()
     renderCanvas()
     renderInspector()
   }

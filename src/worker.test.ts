@@ -61,7 +61,7 @@ const CARDS: Record<string, string> = {
 /** Ответ команды мока: строка — stdout; объект с __throw — отказ (как у execFile: stdout, stderr, код выхода). */
 type Canned = string | { __throw: true; stdout: string; stderr: string }
 
-function makeHost(opts: { focus?: string; storage?: Record<string, unknown>; workerRead?: string; inbox?: string; workerList?: string; dispatchTimes?: string; tasks?: string; gates?: string; ready?: string; workspaces?: unknown[]; repoPath?: string; workers?: Record<string, string>; dropWorkers?: string[]; runId?: string | (() => string); runList?: string; coordinators?: string | (() => string); closedTasks?: string; mailClosesGate?: boolean; sendAnswer?: string; settings?: Record<string, unknown>; library?: { bundled?: boolean; own?: string[] }; projectLacks?: string[]; catalogRows?: string; installedAgents?: string; launchAnswers?: string[]; terminals?: string; launchRefusal?: string; screens?: string; projectWorkerFiles?: Record<string, string>; orphanStat?: string; agentList?: string; noTerminals?: boolean; workspaceId?: string | null; projects?: unknown[] } = {}) {
+function makeHost(opts: { focus?: string; storage?: Record<string, unknown>; workerRead?: string; inbox?: string; workerList?: string; dispatchTimes?: string; tasks?: string; gates?: string; ready?: string; workspaces?: unknown[]; repoPath?: string; workers?: Record<string, string>; dropWorkers?: string[]; runId?: string | (() => string); runList?: string; coordinators?: string | (() => string); closedTasks?: string; mailClosesGate?: boolean; sendAnswer?: string; settings?: Record<string, unknown>; library?: { bundled?: boolean; own?: string[] }; projectLacks?: string[]; catalogRows?: string; installedAgents?: string; launchAnswers?: string[]; terminals?: string; launchRefusal?: string; screens?: string; projectWorkerFiles?: Record<string, string>; orphanStat?: string; agentList?: string; noTerminals?: boolean; workspaceId?: string | null; projects?: unknown[]; projectTemplates?: Record<string, string> } = {}) {
   let created = 0
   let mailSent = false // координатору уже отправили письмо из панели
   const createdWorktrees: string[] = [] // что «создала» команда worktree create в этой сцене
@@ -298,14 +298,25 @@ function makeHost(opts: { focus?: string; storage?: Record<string, unknown>; wor
       const projectFiles = cd === `${PROJECT}/.orca/workers` ? opts.projectWorkerFiles : undefined
       const files: Record<string, string> = isMissingLibrary ? {} : isCards
         ? projectFiles ?? Object.fromEntries(Object.entries({ ...CARDS, ...(opts.workers ?? {}) }).filter(([slug]) => !lacks.includes(slug)))
-        : { demo: TEMPLATE_YAML }
+        // Сцена projectTemplates — файлы шаблонов проекта (по умолчанию один demo, как в библиотеке).
+        // Шаблоны читаются без cd — каталог воркера виден в самом пути перечисления.
+        : !isCards && command.includes(`${PROJECT}/.orca/workflows`) ? (opts.projectTemplates ?? { demo: TEMPLATE_YAML }) : { demo: TEMPLATE_YAML }
       const chunks: string[] = []
       for (const [name, content] of Object.entries(files)) {
-        chunks.push(`__WF_LS__${name}.yaml`)
+        chunks.push(`__WF_LS__${name.endsWith('.yaml') ? name : `${name}.yaml`}`)
         chunks.push(b64(content).replace(/(.{76})/g, '$1\n'))
         chunks.push('__WF_LE__')
       }
       return chunks.join('\n')
+    }
+    if (command.startsWith('ls -1 ') && command.includes('/.orca/workflows')) {
+      // Карточку удаляют: воркер перечисляет шаблоны проекта, чтобы отказаться, если она занята.
+      return Object.keys(opts.projectTemplates ?? { 'demo.workflow.yaml': 1 }).map((name) => (name.endsWith('.yaml') ? name : `${name}.yaml`)).join('\n')
+    }
+    if (command.startsWith('base64 < ') && command.includes('/.orca/workflows/')) {
+      const name = (command.match(/\/\.orca\/workflows\/([^']+)'/) || [])[1] ?? ''
+      const text = (opts.projectTemplates ?? { demo: TEMPLATE_YAML })[name]
+      return text === undefined ? '' : b64(text).replace(/(.{76})/g, '$1\n')
     }
     if (command.includes('__FILE__')) {
       // Spec files still read per cat: answer with a marker per `base64 < '<dir>/<rel>'`.
@@ -362,7 +373,7 @@ const spawned = (): string[] => spawnedCommands
 
 async function withWorker(
   fn: (worker: Awaited<ReturnType<typeof mountWorker>>, host: MockHost, ensured: string[]) => Promise<void>,
-  opts: { focus?: string; storage?: Record<string, unknown>; workerRead?: string; inbox?: string; workerList?: string; dispatchTimes?: string; workspaces?: unknown[]; repoPath?: string; workers?: Record<string, string>; dropWorkers?: string[]; runId?: string | (() => string); runList?: string; coordinators?: string | (() => string); closedTasks?: string; mailClosesGate?: boolean; sendAnswer?: string; settings?: Record<string, unknown>; library?: { bundled?: boolean; own?: string[] }; projectLacks?: string[]; catalogRows?: string; installedAgents?: string; launchAnswers?: string[]; terminals?: string; launchRefusal?: string; screens?: string; projectWorkerFiles?: Record<string, string>; orphanStat?: string; agentList?: string; noTerminals?: boolean; workspaceId?: string | null; projects?: unknown[] } = {}
+  opts: { focus?: string; storage?: Record<string, unknown>; workerRead?: string; inbox?: string; workerList?: string; dispatchTimes?: string; workspaces?: unknown[]; repoPath?: string; workers?: Record<string, string>; dropWorkers?: string[]; runId?: string | (() => string); runList?: string; coordinators?: string | (() => string); closedTasks?: string; mailClosesGate?: boolean; sendAnswer?: string; settings?: Record<string, unknown>; library?: { bundled?: boolean; own?: string[] }; projectLacks?: string[]; catalogRows?: string; installedAgents?: string; launchAnswers?: string[]; terminals?: string; launchRefusal?: string; screens?: string; projectWorkerFiles?: Record<string, string>; orphanStat?: string; agentList?: string; noTerminals?: boolean; workspaceId?: string | null; projects?: unknown[]; projectTemplates?: Record<string, string> } = {}
 ): Promise<void> {
   const host = makeHost(opts)
   const canned = currentCanned as (command: string) => Canned
@@ -884,7 +895,7 @@ test('запуск координатора: два голых шелла под
 /** Поднимает демо-ран из библиотеки на заданных карточках (поверх базовых), ждёт окончания job. */
 function raiseDemo(
   fn: (r: { job: any; worker: Awaited<ReturnType<typeof mountWorker>>; host: MockHost }) => Promise<void>,
-  scene: { workers?: Record<string, string>; dropWorkers?: string[]; worktreeName?: string; launchAnswers?: string[]; terminals?: string; agent?: string; raiseModel?: string; raiseEffort?: string; settings?: Record<string, unknown>; catalogRows?: string; installedAgents?: string; launchRefusal?: string; screens?: string; projectWorkerFiles?: Record<string, string>; orphanStat?: string; agentList?: string; noTerminals?: boolean; workspaceId?: string | null; projects?: unknown[] } = {}
+  scene: { workers?: Record<string, string>; dropWorkers?: string[]; worktreeName?: string; launchAnswers?: string[]; terminals?: string; agent?: string; raiseModel?: string; raiseEffort?: string; settings?: Record<string, unknown>; catalogRows?: string; installedAgents?: string; launchRefusal?: string; screens?: string; projectWorkerFiles?: Record<string, string>; orphanStat?: string; agentList?: string; noTerminals?: boolean; workspaceId?: string | null; projects?: unknown[]; projectTemplates?: Record<string, string> } = {}
 ): Promise<void> {
   return withWorker(async (worker, host) => {
     // agent '' — форма не тронута: координатор по карточке (так шлёт панель с вариантом «по карточке»).
@@ -1107,6 +1118,123 @@ test('одноимённые карточки: корневая побеждае
       { file: 'plan/web-searcher.yaml', by: 'web-searcher.yaml' }
     ], 'проигравшие файлы названы — редактор скажет, что они не действуют')
   }, { projectWorkerFiles: DUPLICATES }))
+
+// ---- папка воркеров флоу (`workers` в шаблоне): два флоу с одними слагами — разные карточки -------------
+// Так живут «Ресёрч на gemini» (общие карточки в корне .orca/workers) и «Ресёрч на claude» (те же
+// слаги, карточки в папке research): без папки оба флоу получали общие карточки.
+const FLOW_CARDS = {
+  'docs-researcher': 'agent: antigravity\nmodel: gemini-4-neon\neffort: high\nspec: GEMINI DOCS\n',
+  'research-synthesizer': 'agent: antigravity\nmodel: gemini-4-neon\nspec: GEMINI SYNTH\n',
+  'research/docs-researcher': 'agent: claude\nmodel: sonnet\nspec: CLAUDE DOCS\n'
+}
+const T_COMMON = 'id: research-gemini\ntitle: Ресёрч на gemini\nsteps:\n  - { id: docs, worker: docs-researcher }\n'
+const T_FOLDER = 'id: research\ntitle: Ресёрч на claude\nworkers: research\nsteps:\n  - { id: docs, worker: docs-researcher }\n  - { id: synth, worker: research-synthesizer, deps: [docs] }\n'
+const FOLDER_SCENE = { projectWorkerFiles: FLOW_CARDS, projectTemplates: { 'research-gemini.workflow.yaml': T_COMMON, 'research.workflow.yaml': T_FOLDER } }
+/** [агент, модель] карточки или шага с этим слагом (у карточки `slug`, у шага — `specialist`). */
+type CardLike = Partial<{ slug: string; specialist: string | null; agent: string | null; model: string | null }>
+const card = (list: CardLike[], slug: string): Array<string | null> | undefined => {
+  const found = list.find((w) => (w.slug ?? w.specialist) === slug)
+  return found && [found.agent ?? null, found.model ?? null]
+}
+
+/** Поднимает ран из шаблона проекта и ждёт конца джобы. */
+async function raiseProjectTemplate(worker: Awaited<ReturnType<typeof mountWorker>>, templateId: string): Promise<any> {
+  const { jobId } = await worker.request('template.instantiate', {
+    source: 'project', projectPath: PROJECT, templateId, objective: 'цель', baseBranch: null, worktreeName: `wt-${templateId}`, agent: ''
+  })
+  let job: any = null
+  for (let i = 0; i < 60; i++) {
+    await new Promise((r) => setTimeout(r, 50))
+    job = (await worker.request('job.get', { jobId })).job
+    if (job && job.status !== 'running') break
+  }
+  return job
+}
+
+test('папка воркеров флоу: одноимённая карточка из папки заменяет общую; своей нет — работает общая', () =>
+  withWorker(async (worker) => {
+    const listed = await worker.request('template.list', { source: 'project', projectPath: PROJECT })
+    const by = Object.fromEntries(listed.templates.map((t) => [t.id, t]))
+    assert.deepEqual([by.research.workers, card(by.research.steps, 'docs-researcher')], ['research', ['claude', 'sonnet']], 'флоу с папкой берёт карточку из неё')
+    assert.deepEqual(card(by.research.steps, 'research-synthesizer'), ['antigravity', 'gemini-4-neon'], 'в папке своей карточки нет — общая')
+    assert.deepEqual(by.research.steps[0].spec, 'CLAUDE DOCS', 'спека — из карточки папки')
+    assert.deepEqual([by['research-gemini'].workers, card(by['research-gemini'].steps, 'docs-researcher')], [null, ['antigravity', 'gemini-4-neon']], 'флоу без папки — общая, как раньше')
+    assert.deepEqual(by.research.missingWorkers, [])
+  }, FOLDER_SCENE))
+
+test('ран флоу с папкой поднимается на карточках из папки: задачи, бриф и ↻ бриф несут их агента и модель', () =>
+  withWorker(async (worker, host) => {
+    const job = await raiseProjectTemplate(worker, 'research')
+    assert.equal(job.status, 'done', job.error ?? '')
+    const auto = host.data().storage[`auto.${job.runId}`] as { tasks: Record<string, { stepId: string; agent: string; model: string | null; effort: string | null }> }
+    const docs = Object.values(auto.tasks).find((t) => t.stepId === 'docs')
+    assert.deepEqual(docs && [docs.agent, docs.model, docs.effort], ['claude', 'sonnet', null], 'задаче шага — агент и модель карточки из папки')
+    const synth = Object.values(auto.tasks).find((t) => t.stepId === 'synth')
+    assert.deepEqual(synth && [synth.agent, synth.model], ['antigravity', 'gemini-4-neon'], 'шаг без карточки в папке — общая')
+    const brief = briefOf(briefWrites(job.runId)[0] ?? '')
+    assert.ok(brief.includes("запуск воркера: --agent 'claude' --model 'sonnet'"), `бриф велит запустить воркера карточкой из папки\n${brief}`)
+    assert.ok(brief.includes("запуск воркера: --agent 'antigravity' --model 'gemini-4-neon'"), 'а шаг без своей карточки — общей')
+    await worker.request('run.brief.refresh', { runId: job.runId })
+    assert.ok(briefOf(briefWrites(job.runId).at(-1) ?? '').includes("запуск воркера: --agent 'claude' --model 'sonnet'"), 'пересобранный бриф — с той же карточкой')
+  }, FOLDER_SCENE))
+
+test('флоу без папки поднимается на общих карточках — как до появления поля', () =>
+  withWorker(async (worker, host) => {
+    const job = await raiseProjectTemplate(worker, 'research-gemini')
+    assert.equal(job.status, 'done', job.error ?? '')
+    const auto = host.data().storage[`auto.${job.runId}`] as { tasks: Record<string, { stepId: string; agent: string; model: string | null }> }
+    assert.deepEqual(card(Object.values(auto.tasks).map((t) => ({ ...t, slug: t.stepId })), 'docs'), ['antigravity', 'gemini-4-neon'])
+  }, FOLDER_SCENE))
+
+test('редактору карточки приходят с учётом папки флоу, и карточка папки — не «затемнена»', () =>
+  withWorker(async (worker) => {
+    const flat = await worker.request('workers.listSmart', { slugs: ['docs-researcher'] })
+    assert.deepEqual([card(flat.workers, 'docs-researcher'), flat.workers.find((w) => w.slug === 'docs-researcher')?.file, flat.shadowed], [['antigravity', 'gemini-4-neon'], 'docs-researcher.yaml', [{ file: 'research/docs-researcher.yaml', by: 'docs-researcher.yaml' }]], 'без папки — общая, карточка папки затемнена')
+    const bound = await worker.request('workers.listSmart', { slugs: ['docs-researcher'], workers: 'research' })
+    assert.deepEqual([card(bound.workers, 'docs-researcher'), bound.workers.find((w) => w.slug === 'docs-researcher')?.file, bound.shadowed], [['claude', 'sonnet'], 'research/docs-researcher.yaml', []], 'с папкой — карточка из неё, и она действует')
+    const other = await worker.request('workers.listSmart', { slugs: ['docs-researcher'], workers: 'no-such-folder' })
+    assert.deepEqual(card(other.workers, 'docs-researcher'), ['antigravity', 'gemini-4-neon'], 'пустая папка — общие карточки')
+  }, FOLDER_SCENE))
+
+test('удаление карточки: занята та, что действует для шаблона — с папкой это карточка папки, а не одноимённая общая', () =>
+  withWorker(async (worker) => {
+    // (карточка из папки флоу занята)
+    await assert.rejects(
+      () => worker.request('workers.delete', { projectPath: PROJECT, slug: 'docs-researcher', file: 'research/docs-researcher.yaml' }),
+      /используется шаблоном research\.workflow\.yaml/
+    )
+    assert.ok(!spawned().some((c) => c.includes('rm -f')), 'ничего не удалено')
+    await worker.request('workers.delete', { projectPath: PROJECT, slug: 'docs-researcher', file: 'docs-researcher.yaml' })
+    assert.ok(spawned().some((c) => c.includes('rm -f') && c.includes('/.orca/workers/docs-researcher.yaml') && !c.includes('research/docs-researcher.yaml')), 'одноимённая общая для этого флоу без эффекта — удаляется')
+  }, { projectWorkerFiles: FLOW_CARDS, projectTemplates: { 'research.workflow.yaml': T_FOLDER } }))
+
+test('удаление карточки без папки у шаблона: занята общая, вложенная одноимённая — свободна', () =>
+  withWorker(async (worker) => {
+    // (общая карточка занята флоу без папки)
+    await assert.rejects(
+      () => worker.request('workers.delete', { projectPath: PROJECT, slug: 'docs-researcher', file: 'docs-researcher.yaml' }),
+      /используется шаблоном research-gemini\.workflow\.yaml/
+    )
+    await worker.request('workers.delete', { projectPath: PROJECT, slug: 'docs-researcher', file: 'research/docs-researcher.yaml' })
+    assert.ok(spawned().some((c) => c.includes('rm -f') && c.includes('/.orca/workers/research/docs-researcher.yaml')), 'затемнённая карточка папки не нужна никому — удаляется')
+  }, { projectWorkerFiles: FLOW_CARDS, projectTemplates: { 'research-gemini.workflow.yaml': T_COMMON } }))
+
+test('копия шаблона в библиотеку забирает карточки, которые пойдут в ран; карточки папки — со своей папкой', () =>
+  withWorker(async (worker) => {
+    await worker.request('template.copy', { from: 'project', to: 'library', templateId: 'research', fromProjectPath: PROJECT, toProjectPath: null })
+    const copies = spawned().filter((c) => c.includes('cp ') && c.includes('/.orca/workers/'))
+    const libWorkers = OWN.replace(/\/workflows$/, '') + '/workers'
+    assert.ok(copies.some((c) => c.includes(`${PROJECT}/.orca/workers/research/docs-researcher.yaml`) && c.includes(`${libWorkers}/research/docs-researcher.yaml`)), `карточка из папки — в ту же папку библиотеки\n${copies.join('\n')}`)
+    assert.ok(copies.some((c) => c.includes(`${PROJECT}/.orca/workers/research-synthesizer.yaml`) && c.includes(`${libWorkers}/research-synthesizer.yaml`)), 'общая карточка шага без своей — тоже')
+    assert.ok(!copies.some((c) => c.includes(`${PROJECT}/.orca/workers/docs-researcher.yaml`)), 'общую одноимённую не берём: флоу работает карточкой из папки')
+  }, { ...FOLDER_SCENE, settings: { libraryDir: '~/my-templates/workflows' }, library: { own: [OWN] } }))
+
+test('схема: workers — папка внутри .orca/workers; иное — ошибка разбора', () =>
+  withWorker(async (worker) => {
+    const listed = await worker.request('template.list', { source: 'project', projectPath: PROJECT })
+    assert.deepEqual(listed.templates.map((t) => [t.id, t.workers]), [['bad-folder', null]], 'неразборчивый шаблон показан с id из имени файла, без папки')
+    assert.ok(String(listed.templates[0]?.error).includes('workers "../etc": ожидалась папка карточек внутри .orca/workers'), `ошибка называет поле и значение\n${listed.templates[0]?.error ?? ''}`)
+  }, { projectTemplates: { 'bad-folder.workflow.yaml': T_FOLDER.replace('workers: research', 'workers: ../etc') } }))
 
 test('workers.save правит существующую карточку в её файле, нового воркера заводит в корне', () =>
   withWorker(async (worker) => {

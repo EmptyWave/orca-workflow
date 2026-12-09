@@ -4,9 +4,15 @@ import type { YamlValue } from './yaml'
 
 const SLUG = /^[a-z][a-z0-9-]{0,63}$/
 
+/** Папка карточек воркеров флоу (поле `workers` шаблона) — путь внутри `.orca/workers`. */
+export const WORKER_FOLDER_RE = /^[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*$/
+
 export type ParsedTemplate = {
   id: string
   title: string
+  /** Папка карточек воркеров этого флоу (в `.orca/workers`): одноимённая карточка из неё
+   *  заменяет общую; своей нет — работает общая. null — только общие карточки. */
+  workers: string | null
   steps: WfStep[]
   specFiles: Record<string, string | null> // step id -> specFile (unresolved path)
 }
@@ -54,6 +60,10 @@ export function parseTemplate(file: string, yaml: YamlValue): ParsedTemplate {
   const id = str(yaml.id ?? '', 'id')
   if (!SLUG.test(id)) throw new Error(`id "${id}": ожидался slug ^[a-z][a-z0-9-]{0,63}$`)
   const title = str(yaml.title ?? '', 'title')
+  const workers = strOrNull(yaml.workers, 'workers')
+  if (workers !== null && !WORKER_FOLDER_RE.test(workers)) {
+    throw new Error(`workers "${workers}": ожидалась папка карточек внутри .orca/workers — например research`)
+  }
   const rawSteps = yaml.steps
   if (!Array.isArray(rawSteps) || rawSteps.length === 0) throw new Error('steps: ожидался непустой список')
 
@@ -226,7 +236,7 @@ export function parseTemplate(file: string, yaml: YamlValue): ParsedTemplate {
   }
 
   void file
-  return { id, title, steps, specFiles }
+  return { id, title, workers, steps, specFiles }
 }
 
 /** Substitutes {{placeholders}} in spec/title/question texts. */

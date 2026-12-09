@@ -1592,6 +1592,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           file,
           steps: parsed.steps,
           error: null,
+          workers: parsed.workers,
           missingWorkers: [],
           coordinator: null,
           coordinatorGeneral: null
@@ -1606,6 +1607,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           file,
           steps: [],
           error: message(error),
+          workers: null,
           missingWorkers: [],
           coordinator: null,
           coordinatorGeneral: null
@@ -1613,10 +1615,13 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
     // Resolve worker cards into steps (agents, models, failover chains) for the preview,
-    // and surface steps whose worker has no card.
-    const specialists = await loadSpecialists(source === 'project' ? projectPath : null)
+    // and surface steps whose worker has no card. У шаблона с папкой (`workers`) одноимённая
+    // карточка из неё заменяет общую — превью показывает агента той карточки, что пойдёт в ран.
+    const every: WfSpecialist[] = []
+    const common = await loadSpecialists(source === 'project' ? projectPath : null, false, [], every)
     for (const template of templates) {
       if (template.error) continue
+      const specialists = bindWorkerFolder(template.workers, common, every)
       const resolved = resolveSteps(template, specialists, {})
       template.steps = resolved
       const known = new Set(specialists.map((sp) => sp.slug))
@@ -1670,10 +1675,42 @@ export default function activate(orca: OrcaWorkerApi): void {
    *  editor tells the person, otherwise they sit on disk without any effect.
    *  Прежде порядок был «как отсортировал find»: `plan/web-searcher.yaml` стоял раньше корневого
    *  (p < w) и побеждал, а `docs-researcher.yaml` — раньше `plan/…` (d < p) и побеждал уже он. */
+  /** Одна карточка из файла каталога воркеров; неразборчивая — с текстом ошибки вместо падения списка. */
+  function parseWorkerCard(content: string, slug: string, rel: string, origin: WfSpecialist['origin']): WfSpecialist {
+    try {
+      const raw = parseYaml(fromBase64(content)) as { [k: string]: unknown }
+      return {
+        slug,
+        // Путь карточки относительно `.orca/workers` — править и удалять её нужно в её файле.
+        file: `${rel}.yaml`,
+        agent: String(raw.agent ?? 'claude'),
+        model: typeof raw.model === 'string' ? raw.model : null,
+        effort: typeof raw.effort === 'string' ? raw.effort : null,
+        swarm: {
+          enabled: (raw as { swarm?: { enable?: unknown } }).swarm?.enable === true,
+          limit: typeof (raw as { swarm?: { limit?: unknown } }).swarm?.limit === 'number' && ((raw as { swarm?: { limit?: number } }).swarm?.limit as number) > 0
+            ? Math.floor((raw as { swarm?: { limit?: number } }).swarm?.limit as number)
+            : null
+        },
+        fallback: Array.isArray(raw.fallback) ? raw.fallback.map(String) : typeof raw.fallback === 'string' && raw.fallback !== '' ? [String(raw.fallback)] : [],
+        // `prompt:` is the card key; `spec:` is the legacy spelling still used by
+        // the shipped demo cards and older projects — read both.
+        spec: typeof raw.prompt === 'string' ? raw.prompt : typeof raw.spec === 'string' && raw.spec !== '' ? raw.spec : null,
+        error: null,
+        origin
+      }
+    } catch (error) {
+      return { slug, file: `${rel}.yaml`, agent: 'claude', model: null, effort: null, swarm: { enabled: false, limit: null }, fallback: [], spec: null, error: message(error), origin }
+    }
+  }
+
+  /** `every` (если передан) собирает ВСЕ карточки, включая затемнённые: они ни на что не влияют
+   *  по плоскому слагу, но шаблон с папкой (`workers`) берёт их из своей папки. */
   async function loadSpecialists(
     projectPath: string | null,
     onlyProject = false,
-    shadowed: ShadowedCard[] = []
+    shadowed: ShadowedCard[] = [],
+    every: WfSpecialist[] = []
   ): Promise<WfSpecialist[]> {
     const root = projectPath ? projectPath.replace(/\/+$/, '') : null
     const dirs: Array<string> = []
@@ -1731,6 +1768,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         // Nested layout: `plan/code-researcher.yaml` answers both to `code-researcher`
         // (flat name) and `plan/code-researcher`.
         const slug = rel.includes('/') ? rel.slice(rel.lastIndexOf('/') + 1) : rel
+        const card = parseWorkerCard(file.content, slug, rel, origin)
+        every.push(card)
         if (seenSlugs.has(slug)) {
           // Проиграла одноимённой карточке этого же каталога: файла она не заменяет и не действует.
           if (winnerFile.has(slug)) shadowed.push({ file: `${rel}.yaml`, by: winnerFile.get(slug) as string })
@@ -1739,34 +1778,36 @@ export default function activate(orca: OrcaWorkerApi): void {
         seenSlugs.add(slug)
         seenSlugs.add(rel)
         winnerFile.set(slug, `${rel}.yaml`)
-        try {
-          const raw = parseYaml(fromBase64(file.content)) as { [k: string]: unknown }
-          out.push({
-            slug,
-            // Путь карточки относительно `.orca/workers` — править и удалять её нужно в её файле.
-            file: `${rel}.yaml`,
-            agent: String(raw.agent ?? 'claude'),
-            model: typeof raw.model === 'string' ? raw.model : null,
-            effort: typeof raw.effort === 'string' ? raw.effort : null,
-            swarm: {
-              enabled: (raw as { swarm?: { enable?: unknown } }).swarm?.enable === true,
-              limit: typeof (raw as { swarm?: { limit?: unknown } }).swarm?.limit === 'number' && ((raw as { swarm?: { limit?: number } }).swarm?.limit as number) > 0
-                ? Math.floor((raw as { swarm?: { limit?: number } }).swarm?.limit as number)
-                : null
-            },
-            fallback: Array.isArray(raw.fallback) ? raw.fallback.map(String) : typeof raw.fallback === 'string' && raw.fallback !== '' ? [String(raw.fallback)] : [],
-            // `prompt:` is the card key; `spec:` is the legacy spelling still used by
-            // the shipped demo cards and older projects — read both.
-            spec: typeof raw.prompt === 'string' ? raw.prompt : typeof raw.spec === 'string' && raw.spec !== '' ? raw.spec : null,
-            error: null,
-            origin
-          })
-        } catch (error) {
-          out.push({ slug, file: `${rel}.yaml`, agent: 'claude', model: null, effort: null, swarm: { enabled: false, limit: null }, fallback: [], spec: null, error: message(error), origin })
-        }
+        out.push(card)
       }
     }
     return out
+  }
+
+  /** Карточки шаблона с папкой (`workers: <папка>`): карточка `<папка>/<слаг>.yaml` заменяет
+   *  общую с тем же слагом — так два флоу с одинаковыми слагами работают разными карточками
+   *  (общие — на одном агенте, в папке — на другом). Своей карточки нет — остаётся общая.
+   *  `every` — все карточки, включая затемнённые: карточка папки почти всегда такая. */
+  function bindWorkerFolder(folder: string | null | undefined, cards: WfSpecialist[], every: WfSpecialist[]): WfSpecialist[] {
+    if (!folder) return cards
+    const own = new Map<string, WfSpecialist>()
+    for (const card of every) {
+      if (card.file !== `${folder}/${card.slug}.yaml`) continue
+      if (!own.has(card.slug) || card.origin === 'project') own.set(card.slug, card)
+    }
+    if (own.size === 0) return cards
+    const bound = cards.map((card) => own.get(card.slug) ?? card)
+    const known = new Set(bound.map((card) => card.slug))
+    for (const [slug, card] of own) if (!known.has(slug)) bound.push(card)
+    return bound
+  }
+
+  /** Карточки для шаблона: общие (проект побеждает библиотеку, менее вложенный файл — более
+   *  вложенный) и, если у шаблона задана папка `workers`, — с подменой из неё. */
+  async function templateCards(template: { workers?: string | null }, projectPath: string | null): Promise<WfSpecialist[]> {
+    const every: WfSpecialist[] = []
+    const cards = await loadSpecialists(projectPath, false, [], every)
+    return bindWorkerFolder(template.workers, cards, every)
   }
 
   /** Файл карточки внутри каталога воркеров. `file` — путь существующей карточки относительно
@@ -1925,7 +1966,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         // Карточки читаются ДО run-create: отсутствующий воркер или битая карточка
         // координатора — ошибка конфигурации, ран с ней не создаём (иначе в истории
         // остаётся пустой ран без задач).
-        const specialists = await loadSpecialists(input.projectPath)
+        const specialists = await templateCards(template, input.projectPath)
         const coordinator = coordinatorCardChecked(template.id, specialists)
         // Кем запускать координатора: явный выбор в форме сильнее карточки (coordinatorLaunch).
         const storedAgent = await orca.settings.get('defaultAgent')
@@ -2857,33 +2898,34 @@ export default function activate(orca: OrcaWorkerApi): void {
     // Библиотечный шаблон должен быть самодостаточным: карточки воркеров флоу
     // (по всем шагам и подшагам) копируются в <lib>/workers, если их там ещё нет.
     let copiedCards = 0
-    if (to === 'library') {
+    if (to === 'library' && fromProjectPath) {
       const slugs = new Set<string>()
       for (const step of template.steps) {
-        if (step.worker) slugs.add(step.worker)
-        for (const sub of step.sub ?? []) if (sub.worker) slugs.add(sub.worker)
+        if (step.specialist) slugs.add(step.specialist)
+        for (const sub of step.sub ?? []) if (sub.specialist) slugs.add(sub.specialist)
       }
-      slugs.delete('')
       if (slugs.size > 0) {
-        const projWorkers = `${(fromProjectPath ?? '').replace(/\/+$/, '')}/.orca/workers`
+        const projRoot = fromProjectPath.replace(/\/+$/, '')
         const libWorkers = (ownLibrary as string).replace(/\/workflows$/, '/workers')
-        const names = [...slugs].map((x) => `-name ${shellQuote(`${x}.yaml`)}`).join(' -o ')
         try {
-          const found = await bridge.run(`find ${shellQuote(projWorkers)} \( ${names} \) 2>/dev/null`)
-          const files = found.split('\n').map((x) => x.trim()).filter((x) => x.endsWith('.yaml'))
-          const missing = files.filter((f) => {
-            const slug = f.split('/').pop()?.replace(/\.yaml$/, '') ?? ''
-            return slug !== ''
-          })
-          if (files.length > 0) {
+          // Те самые карточки, что пошли бы в ран: у шаблона с папкой — из его папки; путь
+          // внутри каталога сохраняется, чтобы в библиотеке шаблон нашёл их там же.
+          // Раньше читалось несуществующее поле шага `worker` (в модели — `specialist`), и
+          // карточки не копировались вовсе.
+          const cards = await templateCards(template, projRoot)
+          const sources = [...slugs]
+            .map((slug) => cards.find((card) => card.slug === slug && card.origin === 'project' && !card.error))
+            .filter((card): card is WfSpecialist => card !== undefined)
+          if (sources.length > 0) {
             await bridge.run(`mkdir -p ${shellPath(libWorkers)}`)
-            for (const f of files) {
-              const slug = f.split('/').pop() ?? ''
-              await bridge.run(`[ -e ${shellQuote(`${libWorkers}/${slug}`)} ] || cp ${shellQuote(f)} ${shellPath(libWorkers)}/ && true`)
+            for (const card of sources) {
+              const target = `${libWorkers}/${card.file}`
+              await bridge.run(
+                `mkdir -p ${shellPath(target.slice(0, target.lastIndexOf('/')))} && { [ -e ${shellPath(target)} ] || cp ${shellQuote(`${projRoot}/.orca/workers/${card.file}`)} ${shellPath(target)}; } && true`
+              )
               copiedCards += 1
             }
           }
-          void missing
         } catch {
           // карточки не скопировались — шаблон останется, но поднимется только в исходном проекте
         }
@@ -3039,6 +3081,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         file: `${parsed.id}.workflow.yaml`,
         steps: parsed.steps,
         error: null,
+        workers: parsed.workers,
         missingWorkers: []
       }
     } catch (error) {
@@ -3050,6 +3093,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         file: 'editor.workflow.yaml',
         steps: [],
         error: message(error),
+        workers: null,
         missingWorkers: []
       }
     }
@@ -3067,7 +3111,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   /** The editor knows the template's worker slugs, not its project (focus lies): pick the
    *  project whose cards actually cover those slugs — focused project first, then the
    *  last-run project, then every repo with .orca/workers. */
-  orca.panels.handle('workers.listSmart', async ({ slugs }) => {
+  orca.panels.handle('workers.listSmart', async ({ slugs, workers: folder }) => {
     everUsed = true
     const wanted: string[] = Array.isArray(slugs) ? slugs.map(String).filter((x) => x !== '') : []
     const candidates: string[] = []
@@ -3092,14 +3136,20 @@ export default function activate(orca: OrcaWorkerApi): void {
     for (const path of candidates) {
       let workers: WfSpecialist[]
       const shadowed: ShadowedCard[] = []
+      const every: WfSpecialist[] = []
       try {
-        workers = await loadSpecialists(path, true, shadowed)
+        workers = await loadSpecialists(path, true, shadowed, every)
       } catch {
         continue
       }
       if (workers.length === 0) continue
+      // У шаблона с папкой (`workers`) редактору нужны карточки из неё: одноимённая карточка
+      // папки заменяет общую и уже не «затемнена» — для этого флоу она действует.
+      workers = bindWorkerFolder(folder, workers, every)
+      const bound = new Set(every.filter((card) => folder && card.file === `${folder}/${card.slug}.yaml`).map((card) => card.file))
+      const stillShadowed = shadowed.filter((card) => !bound.has(card.file))
       const score = wanted.length === 0 ? 0 : wanted.filter((slug) => workers.some((w) => w.slug === slug)).length
-      if (!best || score > best.score) best = { path, workers, score, shadowed }
+      if (!best || score > best.score) best = { path, workers, score, shadowed: stillShadowed }
       if (best.score === wanted.length) break
     }
     if (!best) return { workers: [], projectPath: null, shadowed: [] }
@@ -3147,8 +3197,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     everUsed = true
     const cardDir = `${projectPath.replace(/\/+$/, '')}/.orca/workers`
     const target = cardFileIn(cardDir, slug.trim(), file)
-    // Refuse while any project template still references the worker.
+    const relCard = target.slice(cardDir.length + 1)
+    // Refuse while any project template still references the worker — именно эту карточку:
+    // у шаблона с папкой (`workers`) действует карточка из его папки, а одноимённая общая
+    // (или карточка другой папки) для него без эффекта — её удалять можно.
     const wfDir = `${projectPath.replace(/\/+$/, '')}/.orca/workflows`
+    const every: WfSpecialist[] = []
+    const common = await loadSpecialists(projectPath, true, [], every).catch(() => [] as WfSpecialist[])
     let listing = ''
     try {
       listing = await bridge.run(`ls -1 ${shellPath(wfDir)} 2>/dev/null || true`)
@@ -3164,8 +3219,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
       try {
         const template = parseTemplate(file.replace(/\.yaml$/, ''), parseYaml(raw))
-        const uses = [...template.steps, ...template.steps.flatMap((st) => st.sub ?? [])]
-          .some((st) => st.specialist === slug)
+        const refers = [...template.steps, ...template.steps.flatMap((st) => st.sub ?? [])].some((st) => st.specialist === slug)
+        const uses = refers && bindWorkerFolder(template.workers, common, every).some((card) => card.slug === slug && card.file === relCard)
         if (uses) throw new BridgeError(`специалиста «${slug}» используется шаблоном ${file} — сначала убери его из шаблона`, 'cli_error')
       } catch (error) {
         if (error instanceof BridgeError) throw error
@@ -3207,7 +3262,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       try { template = await loadTemplate('library', null, templateId) } catch { template = null }
     }
     if (!template) throw new BridgeError(`шаблон "${templateId}" не найден ни в проекте, ни в библиотеке`, 'cli_error')
-    const specialists = await loadSpecialists(projectPath)
+    const specialists = await templateCards(template, projectPath)
     const resolved = resolveSteps(template, specialists, {})
     const objective = typeof meta?.objective === 'string' ? meta.objective : ''
     const coordinator = coordinatorCardChecked(template.id, specialists)

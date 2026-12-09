@@ -1739,7 +1739,7 @@ ${S.modelOpen ? (S.agent === '' ? `              <div class="ctxlist"><div class
         return header + project + tplSelect +
           `<div class="card"><h2>${esc(tpl.title || tpl.id)}</h2>
             <div class="rowline" style="align-items:center;gap:6px;margin-bottom:6px">
-              <div class="tiny muted">${esc(tpl.id)} · ${esc(tpl.file)}</div>
+              <div class="tiny muted">${esc(tpl.id)} · ${esc(tpl.file)}${tpl.workers ? ` · <span class="chip" title="Воркеры этого флоу — из папки .orca/workers/${esc(tpl.workers)}/: её одноимённые карточки заменяют общие">воркеры: ${esc(tpl.workers)}/</span>` : ''}</div>
               ${effSource === 'library' && !libReadOnly
                 ? (S.armedDel === `tpl:${tpl.file}`
                     ? `<button class="btn mini" data-act="tpl-del:${esc(tpl.file)}" style="color:var(--orca-destructive,#f85149);border-color:var(--orca-destructive,#f85149)">удалить из библиотеки?</button>`
